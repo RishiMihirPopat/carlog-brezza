@@ -1,0 +1,685 @@
+"""Typed read/write repository over SQLite (stdlib-only so the recorder stays lightweight)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+import json
+import sqlite3
+from typing import Any
+import uuid
+
+from carlog.config import VehicleConfig
+
+DEFAULT_BREZZA_MAINTENANCE: tuple[tuple[str, float | None, int | None], ...] = (
+    ("Engine oil + oil filter", 10000.0, 365),
+    ("Air filter clean / replace", 20000.0, 730),
+    ("Diesel fuel filter", 20000.0, 730),
+    ("Engine coolant", 40000.0, 730),
+    ("Brake & clutch fluid", 40000.0, 730),
+    ("EGR & intake inspection (1.3 DDiS)", 50000.0, None),
+)
+
+
+def utc_iso(ts: float | None = None) -> str:
+    if ts is None:
+        return datetime.now(UTC).isoformat()
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat()
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class Repository:
+    """Data access layer for vehicles, trips, samples, events, health, fill-ups, and maintenance."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    # --- Vehicles ---
+
+    def ensure_default_vehicle(
+        self,
+        cfg: VehicleConfig,
+        vin: str | None = None,
+        capabilities: dict[str, Any] | None = None,
+    ) -> str:
+        row = self.conn.execute(
+            "SELECT id, vin, capabilities_json FROM vehicles WHERE name = ? LIMIT 1",
+            (cfg.name,),
+        ).fetchone()
+        now = utc_iso()
+        cap_json = json.dumps(capabilities) if capabilities is not None else None
+
+        if row is not None:
+            vid = str(row["id"])
+            new_vin = vin or row["vin"]
+            new_cap = cap_json if cap_json is not None else row["capabilities_json"]
+            self.conn.execute(
+                """
+                UPDATE vehicles
+                SET vin = ?, fuel = ?, transmission = ?, engine_cc = ?, tank_litres = ?,
+                    capabilities_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_vin,
+                    cfg.fuel,
+                    cfg.transmission,
+                    cfg.engine_cc,
+                    cfg.tank_litres,
+                    new_cap,
+                    now,
+                    vid,
+                ),
+            )
+            self.conn.commit()
+            self.seed_default_maintenance(vid)
+            return vid
+
+        vid = new_id()
+        self.conn.execute(
+            """
+            INSERT INTO vehicles(
+                id, name, vin, fuel, transmission, engine_cc, tank_litres,
+                capabilities_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                vid,
+                cfg.name,
+                vin,
+                cfg.fuel,
+                cfg.transmission,
+                cfg.engine_cc,
+                cfg.tank_litres,
+                cap_json,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        self.seed_default_maintenance(vid)
+        return vid
+
+    def get_vehicle(self, vehicle_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+        return dict(row) if row else None
+
+    # --- Trips & Samples ---
+
+    def start_trip(
+        self,
+        vehicle_id: str,
+        started_at: str,
+        odo_start_est: float | None = None,
+        ecu_dist_start_km: float | None = None,
+    ) -> str:
+        tid = new_id()
+        now = utc_iso()
+        self.conn.execute(
+            """
+            INSERT INTO trips(
+                id, vehicle_id, started_at, ended_at, status, distance_km,
+                fuel_l_est, fuel_method, odo_start_est, ecu_dist_start_km,
+                ecu_dist_end_km, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, 'active', NULL, NULL, NULL, ?, ?, NULL, ?, ?)
+            """,
+            (tid, vehicle_id, started_at, odo_start_est, ecu_dist_start_km, now, now),
+        )
+        self.conn.commit()
+        return tid
+
+    def insert_samples(
+        self,
+        trip_id: str,
+        rows: Sequence[tuple[float, str, float]],
+        commit: bool = True,
+    ) -> None:
+        if not rows:
+            return
+        self.conn.executemany(
+            "INSERT INTO samples(trip_id, t, pid, value) VALUES (?, ?, ?, ?)",
+            [(trip_id, t, pid, val) for t, pid, val in rows],
+        )
+        if commit:
+            self.conn.commit()
+
+    def finish_trip(
+        self,
+        trip_id: str,
+        ended_at: str,
+        status: str = "complete",
+        ecu_dist_end_km: float | None = None,
+    ) -> None:
+        now = utc_iso()
+        self.conn.execute(
+            """
+            UPDATE trips
+            SET ended_at = ?, status = ?, ecu_dist_end_km = COALESCE(?, ecu_dist_end_km),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (ended_at, status, ecu_dist_end_km, now, trip_id),
+        )
+        self.conn.commit()
+
+    def update_trip_summary(
+        self,
+        trip_id: str,
+        distance_km: float,
+        fuel_l_est: float,
+        fuel_method: str,
+        odo_start_est: float | None = None,
+    ) -> None:
+        now = utc_iso()
+        self.conn.execute(
+            """
+            UPDATE trips
+            SET distance_km = ?, fuel_l_est = ?, fuel_method = ?,
+                odo_start_est = COALESCE(?, odo_start_est), updated_at = ?
+            WHERE id = ?
+            """,
+            (distance_km, fuel_l_est, fuel_method, odo_start_est, now, trip_id),
+        )
+        self.conn.commit()
+
+    def list_trips(
+        self,
+        vehicle_id: str | None = None,
+        limit: int | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if vehicle_id is not None:
+            clauses.append("t.vehicle_id = ?")
+            params.append(vehicle_id)
+        if status is not None:
+            clauses.append("t.status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = f"LIMIT {int(limit)}" if limit is not None else ""
+        sql = f"""
+            SELECT t.*, ts.stats_json
+            FROM trips t
+            LEFT JOIN trip_stats ts ON ts.trip_id = t.id
+            {where}
+            ORDER BY t.started_at DESC
+            {lim}
+        """
+        rows = self.conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["stats"] = json.loads(d["stats_json"]) if d.get("stats_json") else None
+            out.append(d)
+        return out
+
+    def get_trip(self, trip_id_or_prefix: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT t.*, ts.stats_json
+            FROM trips t
+            LEFT JOIN trip_stats ts ON ts.trip_id = t.id
+            WHERE t.id = ? OR t.id LIKE ?
+            ORDER BY t.started_at DESC
+            LIMIT 1
+            """,
+            (trip_id_or_prefix, f"{trip_id_or_prefix}%"),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["stats"] = json.loads(d["stats_json"]) if d.get("stats_json") else None
+        return d
+
+    def get_trip_samples(self, trip_id: str) -> list[tuple[float, str, float]]:
+        rows = self.conn.execute(
+            "SELECT t, pid, value FROM samples WHERE trip_id = ? ORDER BY t ASC",
+            (trip_id,),
+        ).fetchall()
+        return [(float(r["t"]), str(r["pid"]), float(r["value"])) for r in rows]
+
+    # --- Events & Trip Stats ---
+
+    def replace_trip_events(self, trip_id: str, events: Sequence[dict[str, Any]]) -> None:
+        now = utc_iso()
+        self.conn.execute("DELETE FROM events WHERE trip_id = ?", (trip_id,))
+        for ev in events:
+            self.conn.execute(
+                """
+                INSERT INTO events(
+                    id, trip_id, t_start, t_end, type, severity, details_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev.get("id") or new_id(),
+                    trip_id,
+                    float(ev["t_start"]),
+                    float(ev["t_end"]),
+                    str(ev["type"]),
+                    float(ev.get("severity", 0.0)),
+                    json.dumps(ev.get("details") or {}),
+                    now,
+                    now,
+                ),
+            )
+        self.conn.commit()
+
+    def get_trip_events(self, trip_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE trip_id = ? ORDER BY t_start ASC",
+            (trip_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["details"] = json.loads(d["details_json"]) if d.get("details_json") else {}
+            out.append(d)
+        return out
+
+    def save_trip_stats(
+        self,
+        trip_id: str,
+        stats: dict[str, Any],
+        algo_version: int = 1,
+    ) -> None:
+        now = utc_iso()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO trip_stats(trip_id, stats_json, algo_version, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (trip_id, json.dumps(stats), algo_version, now),
+        )
+        self.conn.commit()
+
+    def get_trip_stats(self, trip_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT stats_json FROM trip_stats WHERE trip_id = ?",
+            (trip_id,),
+        ).fetchone()
+        return json.loads(row["stats_json"]) if row else None
+
+    # --- Health Snapshots & DTCs ---
+
+    def replace_trip_health_snapshots(
+        self,
+        vehicle_id: str,
+        trip_id: str,
+        t_iso: str,
+        metrics: dict[str, float],
+    ) -> None:
+        now = utc_iso()
+        self.conn.execute("DELETE FROM health_snapshots WHERE trip_id = ?", (trip_id,))
+        for metric, val in metrics.items():
+            self.conn.execute(
+                """
+                INSERT INTO health_snapshots(
+                    id, vehicle_id, trip_id, t, metric, value, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (new_id(), vehicle_id, trip_id, t_iso, metric, float(val), now, now),
+            )
+        self.conn.commit()
+
+    def add_health_snapshot(
+        self,
+        vehicle_id: str,
+        t_iso: str,
+        metric: str,
+        value: float,
+        trip_id: str | None = None,
+    ) -> str:
+        sid = new_id()
+        now = utc_iso()
+        self.conn.execute(
+            """
+            INSERT INTO health_snapshots(
+                id, vehicle_id, trip_id, t, metric, value, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sid, vehicle_id, trip_id, t_iso, metric, float(value), now, now),
+        )
+        self.conn.commit()
+        return sid
+
+    def list_health_snapshots(
+        self,
+        vehicle_id: str,
+        metric: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = [vehicle_id]
+        metric_clause = ""
+        if metric is not None:
+            metric_clause = "AND metric = ?"
+            params.append(metric)
+        lim = f"LIMIT {int(limit)}" if limit is not None else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM health_snapshots
+            WHERE vehicle_id = ? {metric_clause}
+            ORDER BY t ASC
+            {lim}
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_dtc(
+        self,
+        vehicle_id: str,
+        code: str,
+        kind: str,
+        seen_at: str,
+        freeze_frame: dict[str, Any] | None = None,
+    ) -> bool:
+        """Record an active DTC. Returns True if this is a newly seen active code."""
+        existing = self.conn.execute(
+            """
+            SELECT id, freeze_frame_json FROM dtc_log
+            WHERE vehicle_id = ? AND code = ? AND kind = ? AND cleared_at IS NULL
+            LIMIT 1
+            """,
+            (vehicle_id, code, kind),
+        ).fetchone()
+        now = utc_iso()
+        ff_json = json.dumps(freeze_frame) if freeze_frame else None
+        if existing is not None:
+            self.conn.execute(
+                """
+                UPDATE dtc_log
+                SET last_seen = ?, freeze_frame_json = COALESCE(?, freeze_frame_json),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (seen_at, ff_json, now, existing["id"]),
+            )
+            self.conn.commit()
+            return False
+
+        self.conn.execute(
+            """
+            INSERT INTO dtc_log(
+                id, vehicle_id, code, kind, first_seen, last_seen,
+                cleared_at, freeze_frame_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (new_id(), vehicle_id, code, kind, seen_at, seen_at, ff_json, now, now),
+        )
+        self.conn.commit()
+        return True
+
+    def mark_all_dtcs_cleared(self, vehicle_id: str, cleared_at: str) -> int:
+        now = utc_iso()
+        cur = self.conn.execute(
+            """
+            UPDATE dtc_log
+            SET cleared_at = ?, updated_at = ?
+            WHERE vehicle_id = ? AND cleared_at IS NULL
+            """,
+            (cleared_at, now, vehicle_id),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def list_dtcs(self, vehicle_id: str, active_only: bool = False) -> list[dict[str, Any]]:
+        clause = "AND cleared_at IS NULL" if active_only else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM dtc_log
+            WHERE vehicle_id = ? {clause}
+            ORDER BY last_seen DESC
+            """,
+            (vehicle_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["freeze_frame"] = (
+                json.loads(d["freeze_frame_json"]) if d.get("freeze_frame_json") else None
+            )
+            out.append(d)
+        return out
+
+    # --- Odometer & Fill-ups ---
+
+    def add_odometer_reading(
+        self,
+        vehicle_id: str,
+        t_iso: str,
+        odometer_km: float,
+        ecu_distance_km: float | None = None,
+    ) -> str:
+        oid = new_id()
+        now = utc_iso()
+        self.conn.execute(
+            """
+            INSERT INTO odometer_readings(
+                id, vehicle_id, t, odometer_km, ecu_distance_km, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (oid, vehicle_id, t_iso, float(odometer_km), ecu_distance_km, now, now),
+        )
+        self.conn.commit()
+        return oid
+
+    def list_odometer_readings(self, vehicle_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM odometer_readings WHERE vehicle_id = ? ORDER BY t ASC",
+            (vehicle_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_fillup(
+        self,
+        vehicle_id: str,
+        t_iso: str,
+        litres: float,
+        price_per_litre: float,
+        odometer_km: float | None = None,
+        odometer_source: str = "estimated",
+        amount: float | None = None,
+        full_tank: bool = False,
+        status: str = "confirmed",
+        source: str = "manual",
+        fuel_level_before: float | None = None,
+        fuel_level_after: float | None = None,
+        notes: str | None = None,
+    ) -> str:
+        fid = new_id()
+        now = utc_iso()
+        calc_amount = amount if amount is not None else round(litres * price_per_litre, 2)
+        self.conn.execute(
+            """
+            INSERT INTO fillups(
+                id, vehicle_id, t, odometer_km, odometer_source, litres, amount,
+                price_per_litre, full_tank, status, source, fuel_level_before,
+                fuel_level_after, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                fid,
+                vehicle_id,
+                t_iso,
+                odometer_km,
+                odometer_source,
+                float(litres),
+                calc_amount,
+                float(price_per_litre),
+                1 if full_tank else 0,
+                status,
+                source,
+                fuel_level_before,
+                fuel_level_after,
+                notes,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return fid
+
+    def update_fillup(
+        self,
+        fillup_id_or_prefix: str,
+        *,
+        litres: float | None = None,
+        amount: float | None = None,
+        price_per_litre: float | None = None,
+        odometer_km: float | None = None,
+        odometer_source: str | None = None,
+        full_tank: bool | None = None,
+        status: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM fillups WHERE id = ? OR id LIKE ? ORDER BY t DESC LIMIT 1",
+            (fillup_id_or_prefix, f"{fillup_id_or_prefix}%"),
+        ).fetchone()
+        if row is None:
+            return None
+        cur = dict(row)
+        new_price = price_per_litre if price_per_litre is not None else float(cur["price_per_litre"])
+        if litres is not None:
+            new_litres = litres
+            new_amount = amount if amount is not None else round(new_litres * new_price, 2)
+        elif amount is not None:
+            new_amount = amount
+            new_litres = round(new_amount / new_price, 2) if new_price > 0 else float(cur["litres"])
+        else:
+            new_litres = float(cur["litres"])
+            new_amount = float(cur["amount"]) if cur["amount"] is not None else round(new_litres * new_price, 2)
+
+        new_odo = odometer_km if odometer_km is not None else cur["odometer_km"]
+        new_odo_src = odometer_source if odometer_source is not None else cur["odometer_source"]
+        new_full = (1 if full_tank else 0) if full_tank is not None else int(cur["full_tank"])
+        new_status = status if status is not None else cur["status"]
+        new_notes = notes if notes is not None else cur["notes"]
+        now = utc_iso()
+
+        self.conn.execute(
+            """
+            UPDATE fillups
+            SET litres = ?, amount = ?, price_per_litre = ?, odometer_km = ?,
+                odometer_source = ?, full_tank = ?, status = ?, notes = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_litres,
+                new_amount,
+                new_price,
+                new_odo,
+                new_odo_src,
+                new_full,
+                new_status,
+                new_notes,
+                now,
+                cur["id"],
+            ),
+        )
+        self.conn.commit()
+        updated = self.conn.execute("SELECT * FROM fillups WHERE id = ?", (cur["id"],)).fetchone()
+        return dict(updated) if updated else None
+
+    def list_fillups(
+        self,
+        vehicle_id: str,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = [vehicle_id]
+        clause = ""
+        if status is not None:
+            clause = "AND status = ?"
+            params.append(status)
+        rows = self.conn.execute(
+            f"SELECT * FROM fillups WHERE vehicle_id = ? {clause} ORDER BY t ASC",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Maintenance ---
+
+    def seed_default_maintenance(self, vehicle_id: str) -> None:
+        count = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM maintenance WHERE vehicle_id = ?",
+            (vehicle_id,),
+        ).fetchone()["c"]
+        if count > 0:
+            return
+        now = utc_iso()
+        for item, interval_km, interval_days in DEFAULT_BREZZA_MAINTENANCE:
+            self.conn.execute(
+                """
+                INSERT INTO maintenance(
+                    id, vehicle_id, item, interval_km, interval_days,
+                    last_done_km, last_done_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                (new_id(), vehicle_id, item, interval_km, interval_days, now, now),
+            )
+        self.conn.commit()
+
+    def list_maintenance(self, vehicle_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM maintenance WHERE vehicle_id = ? ORDER BY item ASC",
+            (vehicle_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_maintenance_done(
+        self,
+        vehicle_id: str,
+        item: str,
+        done_km: float | None,
+        done_at: str,
+        interval_km: float | None = None,
+        interval_days: int | None = None,
+    ) -> str:
+        existing = self.conn.execute(
+            "SELECT id, interval_km, interval_days FROM maintenance WHERE vehicle_id = ? AND LOWER(item) = LOWER(?) LIMIT 1",
+            (vehicle_id, item.strip()),
+        ).fetchone()
+        now = utc_iso()
+        if existing is not None:
+            mid = str(existing["id"])
+            self.conn.execute(
+                """
+                UPDATE maintenance
+                SET last_done_km = ?, last_done_at = ?,
+                    interval_km = COALESCE(?, interval_km),
+                    interval_days = COALESCE(?, interval_days),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (done_km, done_at, interval_km, interval_days, now, mid),
+            )
+            self.conn.commit()
+            return mid
+
+        mid = new_id()
+        self.conn.execute(
+            """
+            INSERT INTO maintenance(
+                id, vehicle_id, item, interval_km, interval_days,
+                last_done_km, last_done_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mid,
+                vehicle_id,
+                item.strip(),
+                interval_km,
+                interval_days,
+                done_km,
+                done_at,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return mid

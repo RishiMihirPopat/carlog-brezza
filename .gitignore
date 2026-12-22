@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/raw/*.jsonl
+data/raw/*.json
+config/carlog.toml
+capabilities.json
+elm.log
+
+# Android / Gradle
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore

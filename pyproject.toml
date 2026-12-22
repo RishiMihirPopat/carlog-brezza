@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carlog"
+version = "0.1.0"
+description = "OBD-II trip logger and driving, mileage, and health statistics for a 2016 Vitara Brezza diesel"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyserial>=3.5",
+    "typer>=0.12",
+    "rich>=13.7",
+    "pandas>=2.2",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ELM327-emulator>=3.0.0",
+]
+
+[project.scripts]
+carlog = "carlog.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+carlog = ["storage/*.sql", "data/*.csv"]

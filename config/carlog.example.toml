@@ -1,0 +1,51 @@
+[vehicle]
+name = "Brezza"
+fuel = "diesel"
+transmission = "manual"     # enables gear estimation
+engine_cc = 1248
+tank_litres = 48.0
+
+[adapter]
+port = "COM5"               # or "socket://localhost:35000" for the simulator
+baudrate = 38400
+timeout_s = 2.0
+multi_pid = true            # auto-disabled if capabilities.json says unsupported
+
+[storage]
+db_path = "data/carlog.db"
+raw_log_dir = "data/raw"
+save_raw_jsonl = true
+commit_interval_s = 2.0
+capabilities_path = "config/capabilities.json"
+
+[trip]
+end_grace_s = 90.0          # engine off > 90 s finalises the trip
+
+[behaviour]
+harsh_accel_ms2 = 2.5
+harsh_brake_ms2 = 3.5
+over_rev_rpm = 4000.0
+lug_rpm = 1400.0
+lug_load_pct = 70.0
+cold_coolant_c = 60.0
+cold_rpm = 2500.0
+cold_load_pct = 70.0
+long_idle_s = 120.0
+turbo_hot_window_s = 60.0
+turbo_hot_load_pct = 70.0
+
+[fuel]
+price_per_litre = 104.0     # Hyderabad diesel, Dec 2026; fill-ups override this
+currency = "INR"
+c_load_seed = 0.0044        # L/h per RPM at 100% load (~17.5 L/h at 4000 RPM)
+c_idle_seed = 0.6           # L/h at idle
+fillup_jump_pct = 10.0      # minimum fuel-level jump (%) to flag a pending fill-up
+
+[health]
+crank_dip_warn_v = 9.6
+charge_min_v = 13.8
+charge_max_v = 14.7
+overheat_coolant_c = 102.0
+warmup_target_c = 80.0
+drift_z_threshold = 2.5
+baseline_window = 30

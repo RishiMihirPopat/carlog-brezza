@@ -1,0 +1,71 @@
+code,description
+P0016,Crankshaft/Camshaft Position Correlation Bank 1 Sensor A
+P0087,Fuel Rail/System Pressure - Too Low
+P0088,Fuel Rail/System Pressure - Too High
+P0089,Fuel Pressure Regulator 1 Performance
+P0093,Fuel System Leak Detected - Large Leak
+P0100,Mass or Volume Air Flow Circuit
+P0101,Mass or Volume Air Flow Circuit Range/Performance
+P0102,Mass or Volume Air Flow Circuit Low Input
+P0103,Mass or Volume Air Flow Circuit High Input
+P0105,Manifold Absolute Pressure/Barometric Pressure Circuit
+P0106,Manifold Absolute Pressure/Barometric Pressure Circuit Range/Performance
+P0107,Manifold Absolute Pressure/Barometric Pressure Circuit Low Input
+P0108,Manifold Absolute Pressure/Barometric Pressure Circuit High Input
+P0110,Intake Air Temperature Sensor 1 Circuit
+P0112,Intake Air Temperature Sensor 1 Circuit Low
+P0113,Intake Air Temperature Sensor 1 Circuit High
+P0115,Engine Coolant Temperature Sensor 1 Circuit
+P0116,Engine Coolant Temperature Sensor 1 Circuit Range/Performance
+P0117,Engine Coolant Temperature Sensor 1 Circuit Low
+P0118,Engine Coolant Temperature Sensor 1 Circuit High
+P0120,Throttle/Pedal Position Sensor/Switch A Circuit
+P0128,Coolant Thermostat (Coolant Temperature Below Thermostat Regulating Temperature)
+P0180,Fuel Temperature Sensor A Circuit
+P0190,Fuel Rail Pressure Sensor A Circuit
+P0191,Fuel Rail Pressure Sensor A Circuit Range/Performance
+P0192,Fuel Rail Pressure Sensor A Circuit Low
+P0193,Fuel Rail Pressure Sensor A Circuit High
+P0201,Injector Circuit/Open - Cylinder 1
+P0202,Injector Circuit/Open - Cylinder 2
+P0203,Injector Circuit/Open - Cylinder 3
+P0204,Injector Circuit/Open - Cylinder 4
+P0217,Engine Coolant Over Temperature Condition
+P0219,Engine Overspeed Condition
+P0234,Turbocharger/Supercharger Overboost Condition
+P0236,Turbocharger/Supercharger Boost Sensor A Circuit Range/Performance
+P0237,Turbocharger/Supercharger Boost Sensor A Circuit Low
+P0238,Turbocharger/Supercharger Boost Sensor A Circuit High
+P0243,Turbocharger/Supercharger Wastegate Solenoid A
+P0263,Cylinder 1 Contribution/Balance
+P0266,Cylinder 2 Contribution/Balance
+P0269,Cylinder 3 Contribution/Balance
+P0272,Cylinder 4 Contribution/Balance
+P0299,Turbocharger/Supercharger Underboost
+P0300,Random/Multiple Cylinder Misfire Detected
+P0301,Cylinder 1 Misfire Detected
+P0302,Cylinder 2 Misfire Detected
+P0303,Cylinder 3 Misfire Detected
+P0304,Cylinder 4 Misfire Detected
+P0335,Crankshaft Position Sensor A Circuit
+P0340,Camshaft Position Sensor A Circuit
+P0380,Glow Plug/Heater Circuit A
+P0400,Exhaust Gas Recirculation Flow
+P0401,Exhaust Gas Recirculation Flow Insufficient Detected
+P0402,Exhaust Gas Recirculation Flow Excessive Detected
+P0403,Exhaust Gas Recirculation Control Circuit
+P0404,Exhaust Gas Recirculation Control Circuit Range/Performance
+P0480,Fan 1 Control Circuit
+P0500,Vehicle Speed Sensor A
+P0504,Brake Switch A/B Correlation
+P0560,System Voltage
+P0562,System Voltage Low
+P0563,System Voltage High
+P0606,ECM/PCM Processor
+P0670,Glow Plug Module Control Circuit
+P2135,Throttle/Pedal Position Sensor/Switch A/B Voltage Correlation
+P2263,Turbocharger/Supercharger Boost System Performance
+U0100,Lost Communication With ECM/PCM A
+U0121,Lost Communication With Anti-Lock Brake System Control Module
+U0140,Lost Communication With Body Control Module
+U0155,Lost Communication With Instrument Panel Cluster Control Module

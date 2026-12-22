@@ -1,0 +1,142 @@
+"""Core trip summary metrics: distance, moving vs idle time, speed bands, stops, city/highway."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+SPEED_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("0-40", 0.0, 40.0),
+    ("40-80", 40.0, 80.0),
+    ("80-100", 80.0, 100.0),
+    ("100-120", 100.0, 120.0),
+    ("120+", 120.0, float("inf")),
+)
+
+
+def compute_trip_summary(
+    grid: pd.DataFrame,
+    distance_factor: float = 1.0,
+    dt_s: float = 0.25,
+) -> dict[str, Any]:
+    """Compute core distance, duration, speed distribution, stops/km, and drive classification.
+
+    Maths:
+    - raw_distance_km = sum((speed_kmh / 3600) * dt_s)
+    - distance_km = raw_distance_km * distance_factor
+    """
+    if grid.empty or "speed_kmh" not in grid.columns:
+        return {
+            "duration_s": 0.0,
+            "raw_distance_km": 0.0,
+            "distance_km": 0.0,
+            "moving_s": 0.0,
+            "idle_s": 0.0,
+            "avg_speed_kmh": 0.0,
+            "avg_moving_speed_kmh": 0.0,
+            "max_speed_kmh": 0.0,
+            "max_rpm": 0.0,
+            "avg_rpm": 0.0,
+            "stop_count": 0,
+            "stops_per_km": 0.0,
+            "speed_bands_s": {b[0]: 0.0 for b in SPEED_BANDS},
+            "speed_bands_pct": {b[0]: 0.0 for b in SPEED_BANDS},
+            "drive_type": "city",
+        }
+
+    speed = grid["speed_kmh"].fillna(0.0).clip(lower=0.0)
+    rpm = (
+        grid["rpm"].fillna(0.0).clip(lower=0.0)
+        if "rpm" in grid.columns
+        else pd.Series(np.where(speed > 0, 1500.0, 750.0), index=grid.index)
+    )
+
+    times = grid.index.to_numpy(dtype=float)
+    duration_s = float(max(dt_s, times[-1] - times[0] + dt_s))
+
+    raw_distance_km = float((speed.to_numpy() / 3600.0).sum() * dt_s)
+    distance_km = raw_distance_km * distance_factor
+
+    moving_mask = speed >= 1.0
+    idle_mask = (speed < 1.0) & (rpm > 300.0)
+    moving_s = float(moving_mask.sum() * dt_s)
+    idle_s = float(idle_mask.sum() * dt_s)
+
+    avg_speed_kmh = (distance_km / (duration_s / 3600.0)) if duration_s > 0 else 0.0
+    avg_moving_speed_kmh = (distance_km / (moving_s / 3600.0)) if moving_s > 0 else 0.0
+    max_speed_kmh = float(speed.max())
+
+    running_rpm = rpm[rpm > 0]
+    max_rpm = float(running_rpm.max()) if not running_rpm.empty else 0.0
+    avg_rpm = float(running_rpm.mean()) if not running_rpm.empty else 0.0
+
+    # Count stops: car reached >= 10 km/h, then stayed < 1 km/h for >= 2.0 s
+    stop_count = _count_stops(speed.to_numpy(), dt_s=dt_s)
+    stops_per_km = (stop_count / distance_km) if distance_km >= 0.2 else 0.0
+
+    # Speed bands (measured over active/running trip time)
+    bands_s: dict[str, float] = {}
+    for label, lo, hi in SPEED_BANDS:
+        if label == "0-40":
+            in_band = (speed >= lo) & (speed < hi)
+        elif hi == float("inf"):
+            in_band = speed >= lo
+        else:
+            in_band = (speed >= lo) & (speed < hi)
+        bands_s[label] = round(float(in_band.sum() * dt_s), 1)
+
+    total_band_s = max(1e-6, sum(bands_s.values()))
+    bands_pct = {k: round(v * 100.0 / total_band_s, 1) for k, v in bands_s.items()}
+
+    # Classify city / highway / mixed
+    highway_moving_s = float((speed >= 70.0).sum() * dt_s)
+    highway_share = (highway_moving_s / moving_s) if moving_s > 0 else 0.0
+    if highway_share >= 0.50 and stops_per_km < 0.35:
+        drive_type = "highway"
+    elif avg_moving_speed_kmh < 35.0 or stops_per_km >= 0.8:
+        drive_type = "city"
+    else:
+        drive_type = "mixed"
+
+    return {
+        "duration_s": round(duration_s, 1),
+        "raw_distance_km": round(raw_distance_km, 3),
+        "distance_km": round(distance_km, 3),
+        "moving_s": round(moving_s, 1),
+        "idle_s": round(idle_s, 1),
+        "avg_speed_kmh": round(avg_speed_kmh, 1),
+        "avg_moving_speed_kmh": round(avg_moving_speed_kmh, 1),
+        "max_speed_kmh": round(max_speed_kmh, 1),
+        "max_rpm": round(max_rpm, 0),
+        "avg_rpm": round(avg_rpm, 0),
+        "stop_count": stop_count,
+        "stops_per_km": round(stops_per_km, 2),
+        "speed_bands_s": bands_s,
+        "speed_bands_pct": bands_pct,
+        "drive_type": drive_type,
+    }
+
+
+def _count_stops(speed_arr: np.ndarray, dt_s: float) -> int:
+    min_stop_steps = max(1, int(round(2.0 / dt_s)))
+    was_cruising = False
+    stopped_steps = 0
+    stops = 0
+    counted_this_stop = False
+
+    for v in speed_arr:
+        if v >= 10.0:
+            was_cruising = True
+            stopped_steps = 0
+            counted_this_stop = False
+        elif v < 1.0 and was_cruising:
+            stopped_steps += 1
+            if stopped_steps >= min_stop_steps and not counted_this_stop:
+                stops += 1
+                counted_this_stop = True
+        elif v >= 3.0:
+            stopped_steps = 0
+
+    return stops

@@ -1,0 +1,183 @@
+# Builds, tests, and publishes the CarLog Android APK on GitHub Releases.
+#
+# Triggers:
+#   - Automatically when a tag matching `v*` (e.g. `v1.0.1`) is pushed
+#   - Manually via Actions -> "Release Android APK" -> "Run workflow"
+#
+# Optional release signing secrets (Settings -> Secrets and variables -> Actions):
+#   KEYSTORE_BASE64   - Base64-encoded .jks/.keystore file
+#   KEYSTORE_PASSWORD - Keystore store password
+#   KEY_ALIAS         - Key alias inside the keystore
+#   KEY_PASSWORD      - Key password
+# If these secrets are not configured, the APK is signed with the debug keystore
+# so it remains directly installable (sideloadable) on Android 10+.
+
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0). Leave empty to use v1.0.0."
+        required: false
+        default: "v1.0.0"
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build & Publish APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG:-v1.0.0}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            VCODE=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          else
+            VCODE="${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VCODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG}, versionName=${VERSION}, versionCode=${VCODE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode optional release keystore
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+            KS_FILE="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            echo "CARLOG_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "CARLOG_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "CARLOG_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "CARLOG_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "signing_mode=release keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_mode=debug keystore (sideloadable)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew test --no-daemon --stacktrace
+
+      - name: Build minified signed APK
+        working-directory: android
+        run: |
+          ./gradlew assembleRelease \
+            -PversionName="${{ steps.meta.outputs.version_name }}" \
+            -PversionCode="${{ steps.meta.outputs.version_code }}" \
+            --no-daemon --stacktrace
+
+      - name: Prepare release artifacts & SHA-256
+        id: artifacts
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$SRC_APK" ]]; then
+            echo "Expected signed APK not found at $SRC_APK" >&2
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          mkdir -p dist-release
+          APK_NAME="carlog-brezza-${TAG}.apk"
+          APK_PATH="dist-release/${APK_NAME}"
+          cp "$SRC_APK" "$APK_PATH"
+          SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          printf '%s  %s\n' "$SHA256" "$APK_NAME" > "${APK_PATH}.sha256"
+          SIZE_HR="$(du -h "$APK_PATH" | awk '{print $1}')"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${APK_PATH}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${APK_PATH}.sha256" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size_hr=${SIZE_HR}" >> "$GITHUB_OUTPUT"
+          echo "Built ${APK_NAME} (${SIZE_HR}), SHA-256=${SHA256}"
+
+      - name: Ensure git tag exists for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "CarLog Brezza ${TAG}"
+            git push origin "$TAG"
+          fi
+
+      - name: Publish GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK_PATH="${{ steps.artifacts.outputs.apk_path }}"
+          SHA_PATH="${{ steps.artifacts.outputs.sha_path }}"
+          APK_NAME="${{ steps.artifacts.outputs.apk_name }}"
+          SHA256="${{ steps.artifacts.outputs.sha256 }}"
+          SIZE_HR="${{ steps.artifacts.outputs.size_hr }}"
+          SIGNING_MODE="${{ steps.signing.outputs.signing_mode }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading/replacing APK assets..."
+            gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
+          else
+            PRERELEASE_FLAG=""
+            if [[ "$INPUT_PRERELEASE" == "true" || "$TAG" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            printf '### Android APK\n- **File:** `%s` (%s, Android 10+ / API 29+, signed with %s)\n- **SHA-256:** `%s`\n' \
+              "$APK_NAME" "$SIZE_HR" "$SIGNING_MODE" "$SHA256" > "$NOTES_FILE"
+
+            gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
+              --title "CarLog Brezza ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi

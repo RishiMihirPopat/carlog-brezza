@@ -10,17 +10,44 @@ android {
     namespace = "com.carlog.app"
     compileSdk = 35
 
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+
     defaultConfig {
         applicationId = "com.carlog.brezza"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = propVersionCode ?: 1
+        versionName = propVersionName ?: "1.0.0"
+    }
+
+    val ksPath = System.getenv("CARLOG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val ksPassword = System.getenv("CARLOG_KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("CARLOG_KEY_ALIAS")
+    val ksKeyPassword = System.getenv("CARLOG_KEY_PASSWORD")
+    val hasReleaseSigning = ksPath != null && file(ksPath).exists() &&
+        !ksPassword.isNullOrEmpty() && !ksAlias.isNullOrEmpty() && !ksKeyPassword.isNullOrEmpty()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

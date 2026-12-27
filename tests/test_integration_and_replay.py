@@ -7,9 +7,9 @@ from pathlib import Path
 import socket
 import time
 
-from elm.elm import Elm
 import pytest
 from typer.testing import CliRunner
+from virtual_brezza import VirtualBrezzaTcpServer
 
 from carlog.analytics import analyze_and_store_trip
 from carlog.cli import app
@@ -22,12 +22,6 @@ from carlog.storage.db import open_db
 from carlog.storage.repository import Repository
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
-
-
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def test_replay_jsonl_is_100_percent_deterministic() -> None:
@@ -58,21 +52,20 @@ def test_replay_jsonl_is_100_percent_deterministic() -> None:
 
 
 def test_live_tcp_elm327_emulator_probe_and_record() -> None:
-    port = _free_tcp_port()
-    with Elm(batch_mode=True, net_port=port) as _emu:
-        # Wait briefly for ELM327-emulator TCP listener to bind
+    with VirtualBrezzaTcpServer(port=0) as emu:
+        # Wait briefly for TCP ELM327 listener to accept connections
         deadline = time.monotonic() + 5.0
         connected = False
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                with socket.create_connection(("127.0.0.1", emu.port), timeout=0.3):
                     connected = True
                     break
             except OSError:
                 time.sleep(0.1)
-        assert connected, "ELM327-emulator TCP server failed to start"
+        assert connected, "VirtualBrezzaTcpServer failed to start"
 
-        url = f"socket://127.0.0.1:{port}"
+        url = f"socket://127.0.0.1:{emu.port}"
 
         # 1. Phase 0 capability discovery over TCP socket
         with SerialTransport(url, timeout_s=3.0) as tr:

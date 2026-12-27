@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+import socketserver
+import threading
+from typing import Any
 
 from carlog.config import AppConfig
 from carlog.obd.transport import Transport
@@ -73,7 +76,7 @@ class VirtualBrezzaTransport(Transport):
 
         if norm == "ATZ":
             return "ELM327 v1.5"
-        if norm in {"ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "ATSH7E0", "ATSH7DF"}:
+        if norm in {"ATE0", "ATL0", "ATS0", "ATH0", "ATSH7E0", "ATSH7DF"} or norm.startswith(("ATSP", "ATAT", "ATST")):
             return "OK"
         if norm == "ATDP":
             return "ISO 15765-4 (CAN 11/500)"
@@ -221,6 +224,77 @@ def generate_fixture_jsonl(out_path: Path, profile_fn: Callable[[float], CarStat
     )
     daemon.run(reconnect=False, poll_sleep_s=0.0)
     return out_path
+
+
+class _ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class VirtualBrezzaTcpServer:
+    """Loopback TCP ELM327 server backed by VirtualBrezzaTransport (stdlib-only)."""
+
+    def __init__(
+        self,
+        port: int = 0,
+        profile_fn: Callable[[float], CarStateAtTime | None] | None = None,
+    ) -> None:
+        self._requested_port = port
+        self._profile_fn = profile_fn or (
+            lambda _t: CarStateAtTime(
+                rpm=1850.0,
+                speed_kmh=48.0,
+                load_pct=46.0,
+                coolant_c=84.0,
+                map_kpa=165.0,
+                maf_gps=24.0,
+            )
+        )
+        self._server: _ReusableThreadingTCPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = port
+
+    def __enter__(self) -> VirtualBrezzaTcpServer:
+        profile_fn = self._profile_fn
+
+        class _ElmHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                ecu = VirtualBrezzaTransport(profile_fn)
+                ecu.open()
+                buf = bytearray()
+                while True:
+                    try:
+                        chunk = self.request.recv(1024)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while b"\r" in buf or b"\n" in buf:
+                        sep_idx = min(
+                            idx for idx in (buf.find(b"\r"), buf.find(b"\n")) if idx != -1
+                        )
+                        raw_cmd = bytes(buf[:sep_idx]).decode("ascii", errors="ignore").strip()
+                        del buf[: sep_idx + 1]
+                        if not raw_cmd:
+                            continue
+                        resp = ecu.send_command(raw_cmd)
+                        self.request.sendall(f"{resp}\r\n>".encode("ascii"))
+
+        self._server = _ReusableThreadingTCPServer(("127.0.0.1", self._requested_port), _ElmHandler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
 
 
 if __name__ == "__main__":

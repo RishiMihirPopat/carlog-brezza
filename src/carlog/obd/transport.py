@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import time
-from typing import Self
+from typing import Protocol, Self, cast
 
 import serial
+
+
+class _SerialPort(Protocol):
+    is_open: bool
+
+    @property
+    def in_waiting(self) -> int: ...
+    def reset_input_buffer(self) -> None: ...
+    def write(self, data: bytes) -> int | None: ...
+    def flush(self) -> None: ...
+    def read(self, size: int = 1) -> bytes: ...
+    def close(self) -> None: ...
 
 
 class TransportError(Exception):
@@ -62,17 +74,20 @@ class SerialTransport(Transport):
         self.port = port
         self.baudrate = baudrate
         self.timeout_s = timeout_s
-        self._ser: serial.SerialBase | None = None
+        self._ser: _SerialPort | None = None
 
     def open(self) -> None:
         if self._ser is not None and self._ser.is_open:
             return
         try:
-            self._ser = serial.serial_for_url(
-                self.port,
-                baudrate=self.baudrate,
-                timeout=0.05,
-                write_timeout=self.timeout_s,
+            self._ser = cast(
+                _SerialPort,
+                serial.serial_for_url(
+                    self.port,
+                    baudrate=self.baudrate,
+                    timeout=0.05,
+                    write_timeout=self.timeout_s,
+                ),
             )
         except (serial.SerialException, OSError) as exc:
             raise TransportError(f"Failed to open {self.port}: {exc}") from exc

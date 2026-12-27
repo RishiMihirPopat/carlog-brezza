@@ -108,35 +108,35 @@ class VirtualBrezzaTransport(Transport):
 
     def _encode_mode01(self, pid: int, st: CarStateAtTime) -> bytes | None:
         if pid == 0x04:
-            return bytes([min(255, max(0, int(round(st.load_pct * 255.0 / 100.0))))])
+            return bytes([min(255, max(0, round(st.load_pct * 255.0 / 100.0)))])
         if pid == 0x05:
-            return bytes([min(255, max(0, int(round(st.coolant_c + 40.0))))])
+            return bytes([min(255, max(0, round(st.coolant_c + 40.0)))])
         if pid == 0x0B:
-            return bytes([min(255, max(0, int(round(st.map_kpa))))])
+            return bytes([min(255, max(0, round(st.map_kpa)))])
         if pid == 0x0C:
-            raw = min(65535, max(0, int(round(st.rpm * 4.0))))
+            raw = min(65535, max(0, round(st.rpm * 4.0)))
             return raw.to_bytes(2, "big")
         if pid == 0x0D:
-            return bytes([min(255, max(0, int(round(st.speed_kmh))))])
+            return bytes([min(255, max(0, round(st.speed_kmh)))])
         if pid == 0x0F:
-            return bytes([min(255, max(0, int(round(st.iat_c + 40.0))))])
+            return bytes([min(255, max(0, round(st.iat_c + 40.0)))])
         if pid == 0x10:
-            raw = min(65535, max(0, int(round(st.maf_gps * 100.0))))
+            raw = min(65535, max(0, round(st.maf_gps * 100.0)))
             return raw.to_bytes(2, "big")
         if pid == 0x11:
-            return bytes([min(255, max(0, int(round(st.load_pct * 255.0 / 100.0))))])
+            return bytes([min(255, max(0, round(st.load_pct * 255.0 / 100.0)))])
         if pid == 0x1F:
-            return int(300).to_bytes(2, "big")
+            return (300).to_bytes(2, "big")
         if pid == 0x21:
             return (0).to_bytes(2, "big")
         if pid == 0x23:
             # 350 bar -> 35000 kPa -> raw 3500
-            rail_raw = int(round((28000.0 + st.load_pct * 1000.0) / 10.0))
+            rail_raw = round((28000.0 + st.load_pct * 1000.0) / 10.0)
             return min(65535, rail_raw).to_bytes(2, "big")
         if pid == 0x31:
-            return int(round(st.ecu_dist_km)).to_bytes(2, "big")
+            return round(st.ecu_dist_km).to_bytes(2, "big")
         if pid == 0x33:
-            return bytes([int(round(st.baro_kpa))])
+            return bytes([round(st.baro_kpa)])
         return None
 
 

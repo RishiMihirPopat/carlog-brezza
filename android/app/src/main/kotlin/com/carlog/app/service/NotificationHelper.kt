@@ -70,9 +70,16 @@ object NotificationHelper {
 
     fun postTripSummary(context: Context, tripId: String, stats: FullTripStats) {
         if (!canPost(context)) return
-        val kml = stats.fuel.kmPerL?.let { "%.1f km/L".format(it) } ?: "idle"
-        val cruise = if (stats.drivetrain.cruiseDistanceKm >= 0.5) " · Cruise %.1f km".format(stats.drivetrain.cruiseDistanceKm) else ""
-        val text = "%.2f km · %s · ₹%.0f · Eco %.0f%s".format(
+        val locale = java.util.Locale.getDefault()
+        val kml = stats.fuel.kmPerL?.let { String.format(locale, "%.1f km/L", it) } ?: "idle"
+        val cruise = if (stats.drivetrain.cruiseDistanceKm >= 0.5) {
+            String.format(locale, " · Cruise %.1f km", stats.drivetrain.cruiseDistanceKm)
+        } else {
+            ""
+        }
+        val text = String.format(
+            locale,
+            "%.2f km · %s · ₹%.0f · Eco %.0f%s",
             stats.trip.distanceKm, kml, stats.fuel.costInr, stats.behaviour.ecoScore, cruise,
         )
         val openIntent = PendingIntent.getActivity(
@@ -82,12 +89,12 @@ object NotificationHelper {
         )
         val notif = NotificationCompat.Builder(context, CHANNEL_SUMMARY)
             .setSmallIcon(R.drawable.ic_carlog_launcher)
-            .setContentTitle("Trip Complete (${stats.trip.driveType.replaceFirstChar { it.uppercase() }})")
+            .setContentTitle("Trip Complete (${stats.trip.driveType.replaceFirstChar { it.uppercase(locale) }})")
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
-        NotificationManagerCompat.from(context).notify(NOTIF_ID_TRIP_BASE + (tripId.hashCode() and 0x3FF), notif)
+        notifySafely(context, NOTIF_ID_TRIP_BASE + (tripId.hashCode() and 0x3FF), notif)
     }
 
     fun postPendingUpiFillup(
@@ -98,34 +105,43 @@ object NotificationHelper {
         merchant: String?,
     ) {
         if (!canPost(context)) return
+        val locale = java.util.Locale.getDefault()
         val notifId = NOTIF_ID_FILLUP_BASE + (fillupId.hashCode() and 0x3FF)
         val label = merchant ?: "Fuel station"
         val fullPi = actionIntent(context, NotificationActionReceiver.ACTION_CONFIRM_FULL, fillupId, notifId, 11)
         val partialPi = actionIntent(context, NotificationActionReceiver.ACTION_CONFIRM_PARTIAL, fillupId, notifId, 12)
         val ignorePi = actionIntent(context, NotificationActionReceiver.ACTION_IGNORE_FILLUP, fillupId, notifId, 13)
 
+        val publicVersion = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_carlog_launcher)
+            .setContentTitle("Fuel Fill-Up Detected")
+            .setContentText("Unlock device to confirm fill-up")
+            .build()
+
         val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_carlog_launcher)
-            .setContentTitle("Diesel Fill-Up Detected (₹%.0f)".format(amountInr))
-            .setContentText("$label · %.2f L estimated — tap to confirm".format(litres))
+            .setContentTitle(String.format(locale, "Diesel Fill-Up Detected (₹%.0f)", amountInr))
+            .setContentText(String.format(locale, "%s · %.2f L estimated — tap to confirm", label, litres))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .setAutoCancel(true)
             .addAction(0, "Full Tank", fullPi)
             .addAction(0, "Partial", partialPi)
             .addAction(0, "Ignore", ignorePi)
             .build()
-        NotificationManagerCompat.from(context).notify(notifId, notif)
+        notifySafely(context, notifId, notif)
     }
 
     fun postHealthAlert(context: Context, alert: HealthAlert) {
         if (!canPost(context)) return
         val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_carlog_launcher)
-            .setContentTitle("Brezza Health ${alert.severity.uppercase()}: ${alert.label}")
+            .setContentTitle("Brezza Health ${alert.severity.uppercase(java.util.Locale.US)}: ${alert.label}")
             .setStyle(NotificationCompat.BigTextStyle().bigText(alert.message))
             .setContentText(alert.message)
             .setAutoCancel(true)
             .build()
-        NotificationManagerCompat.from(context).notify(NOTIF_ID_ALERT_BASE + (alert.metric.hashCode() and 0x3FF), notif)
+        notifySafely(context, NOTIF_ID_ALERT_BASE + (alert.metric.hashCode() and 0x3FF), notif)
     }
 
     private fun actionIntent(
@@ -143,6 +159,20 @@ object NotificationHelper {
             .putExtra(NotificationActionReceiver.EXTRA_NOTIF_ID, notifId),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
+
+    private fun notifySafely(context: Context, notificationId: Int, notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently; ignore cleanly
+        }
+    }
 
     private fun canPost(context: Context): Boolean {
         if (Build.VERSION.SDK_INT >= 33) {

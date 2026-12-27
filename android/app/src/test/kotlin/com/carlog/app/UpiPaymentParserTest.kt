@@ -66,5 +66,48 @@ class UpiPaymentParserTest {
                 now - 60_000L,
             )
         ).isNull()
+
+        // 5. STOP_WINDOW_ONLY must omit unverified personal payee names for PII minimization
+        assertThat(unlabeled.merchant).isNull()
+
+        // 6. Payment BEFORE engine stop must NOT trigger STOP_WINDOW_ONLY (asymmetric window)
+        assertThat(
+            UpiPaymentParser.parse(
+                packageName = "com.phonepe.app",
+                title = "Payment successful",
+                text = "Paid ₹1,800 to JOHN DOE",
+                timestampMs = now - 60_000L,
+                lastEngineStopMs = now,
+            )
+        ).isNull()
+
+        // 7. Amazon Pay fuel payment is accepted, while Amazon shopping order is still rejected
+        val amazonPayFuel = UpiPaymentParser.parse(
+            packageName = "in.amazon.mShop.android.shopping",
+            title = "Amazon Pay",
+            text = "Paid ₹2,100 to INDIAN OIL PETROL PUMP via Amazon Pay UPI",
+            timestampMs = now,
+            lastEngineStopMs = now - 120_000L,
+        )
+        assertThat(amazonPayFuel).isNotNull()
+        assertThat(amazonPayFuel!!.amountInr).isWithin(0.01).of(2100.0)
+        assertThat(amazonPayFuel.confidence).isEqualTo(PaymentMatchConfidence.MERCHANT_AND_STOP)
+
+        assertThat(
+            UpiPaymentParser.parse(
+                packageName = "com.google.android.apps.nbu.paisa.user",
+                title = "You paid ₹1,499",
+                text = "Paid ₹1,499 to AMAZON SELLER SERVICES via UPI",
+                timestampMs = now,
+                lastEngineStopMs = now - 60_000L,
+            )
+        ).isNull()
+
+        // 8. Notification text helper preserves full bigText when shortText is truncated
+        val combined = UpiPaymentParser.combineNotificationText(
+            shortText = "Paid ₹2,000...",
+            bigText = "Paid ₹2,000.00 to HPCL KUKATPALLY via UPI Ref 123456",
+        )
+        assertThat(combined).contains("HPCL KUKATPALLY")
     }
 }

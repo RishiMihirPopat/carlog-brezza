@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Self
 import uuid
 
 from carlog.config import VehicleConfig
@@ -31,11 +32,50 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
+def _escape_like_prefix(prefix: str) -> str:
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
+
+
 class Repository:
     """Data access layer for vehicles, trips, samples, events, health, fill-ups, and maintenance."""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
+        self._tx_depth = 0
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group multiple repository writes into a single atomic SQLite transaction."""
+        if self._tx_depth == 0:
+            self._tx_depth += 1
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+            finally:
+                self._tx_depth -= 1
+        else:
+            self._tx_depth += 1
+            try:
+                yield
+            finally:
+                self._tx_depth -= 1
+
+    def _maybe_commit(self) -> None:
+        if self._tx_depth == 0:
+            self.conn.commit()
 
     # --- Vehicles ---
 
@@ -45,63 +85,62 @@ class Repository:
         vin: str | None = None,
         capabilities: dict[str, Any] | None = None,
     ) -> str:
-        row = self.conn.execute(
-            "SELECT id, vin, capabilities_json FROM vehicles WHERE name = ? LIMIT 1",
-            (cfg.name,),
-        ).fetchone()
-        now = utc_iso()
-        cap_json = json.dumps(capabilities) if capabilities is not None else None
+        with self.transaction():
+            row = self.conn.execute(
+                "SELECT id, vin, capabilities_json FROM vehicles WHERE name = ? LIMIT 1",
+                (cfg.name,),
+            ).fetchone()
+            now = utc_iso()
+            cap_json = json.dumps(capabilities) if capabilities is not None else None
 
-        if row is not None:
-            vid = str(row["id"])
-            new_vin = vin or row["vin"]
-            new_cap = cap_json if cap_json is not None else row["capabilities_json"]
+            if row is not None:
+                vid = str(row["id"])
+                new_vin = vin or row["vin"]
+                new_cap = cap_json if cap_json is not None else row["capabilities_json"]
+                self.conn.execute(
+                    """
+                    UPDATE vehicles
+                    SET vin = ?, fuel = ?, transmission = ?, engine_cc = ?, tank_litres = ?,
+                        capabilities_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_vin,
+                        cfg.fuel,
+                        cfg.transmission,
+                        cfg.engine_cc,
+                        cfg.tank_litres,
+                        new_cap,
+                        now,
+                        vid,
+                    ),
+                )
+                self.seed_default_maintenance(vid)
+                return vid
+
+            vid = new_id()
             self.conn.execute(
                 """
-                UPDATE vehicles
-                SET vin = ?, fuel = ?, transmission = ?, engine_cc = ?, tank_litres = ?,
-                    capabilities_json = ?, updated_at = ?
-                WHERE id = ?
+                INSERT INTO vehicles(
+                    id, name, vin, fuel, transmission, engine_cc, tank_litres,
+                    capabilities_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    new_vin,
+                    vid,
+                    cfg.name,
+                    vin,
                     cfg.fuel,
                     cfg.transmission,
                     cfg.engine_cc,
                     cfg.tank_litres,
-                    new_cap,
+                    cap_json,
                     now,
-                    vid,
+                    now,
                 ),
             )
-            self.conn.commit()
             self.seed_default_maintenance(vid)
             return vid
-
-        vid = new_id()
-        self.conn.execute(
-            """
-            INSERT INTO vehicles(
-                id, name, vin, fuel, transmission, engine_cc, tank_litres,
-                capabilities_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                vid,
-                cfg.name,
-                vin,
-                cfg.fuel,
-                cfg.transmission,
-                cfg.engine_cc,
-                cfg.tank_litres,
-                cap_json,
-                now,
-                now,
-            ),
-        )
-        self.conn.commit()
-        self.seed_default_maintenance(vid)
-        return vid
 
     def get_vehicle(self, vehicle_id: str) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
@@ -128,7 +167,7 @@ class Repository:
             """,
             (tid, vehicle_id, started_at, odo_start_est, ecu_dist_start_km, now, now),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return tid
 
     def insert_samples(
@@ -144,7 +183,29 @@ class Repository:
             [(trip_id, t, pid, val) for t, pid, val in rows],
         )
         if commit:
-            self.conn.commit()
+            self._maybe_commit()
+
+    def set_trip_ecu_distance(
+        self,
+        trip_id: str,
+        *,
+        start_km: float | None = None,
+        end_km: float | None = None,
+    ) -> None:
+        if start_km is None and end_km is None:
+            return
+        now = utc_iso()
+        self.conn.execute(
+            """
+            UPDATE trips
+            SET ecu_dist_start_km = COALESCE(?, ecu_dist_start_km),
+                ecu_dist_end_km = COALESCE(?, ecu_dist_end_km),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (start_km, end_km, now, trip_id),
+        )
+        self._maybe_commit()
 
     def finish_trip(
         self,
@@ -163,7 +224,40 @@ class Repository:
             """,
             (ended_at, status, ecu_dist_end_km, now, trip_id),
         )
-        self.conn.commit()
+        self._maybe_commit()
+
+    def recover_orphaned_trips(self, vehicle_id: str) -> list[str]:
+        """Finalize any trips left in status='active' from a prior crash as 'interrupted'."""
+        rows = self.conn.execute(
+            """
+            SELECT t.id, t.started_at, MAX(s.t) AS last_sample_t
+            FROM trips t
+            LEFT JOIN samples s ON s.trip_id = t.id
+            WHERE t.vehicle_id = ? AND t.status = 'active' AND t.ended_at IS NULL
+            GROUP BY t.id
+            ORDER BY t.started_at ASC
+            """,
+            (vehicle_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        recovered: list[str] = []
+        now = utc_iso()
+        with self.transaction():
+            for row in rows:
+                tid = str(row["id"])
+                last_t = row["last_sample_t"]
+                ended_at = utc_iso(float(last_t)) if last_t is not None else str(row["started_at"])
+                self.conn.execute(
+                    """
+                    UPDATE trips
+                    SET ended_at = ?, status = 'interrupted', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (ended_at, now, tid),
+                )
+                recovered.append(tid)
+        return recovered
 
     def update_trip_summary(
         self,
@@ -183,7 +277,7 @@ class Repository:
             """,
             (distance_km, fuel_l_est, fuel_method, odo_start_est, now, trip_id),
         )
-        self.conn.commit()
+        self._maybe_commit()
 
     def list_trips(
         self,
@@ -200,14 +294,17 @@ class Repository:
             clauses.append("t.status = ?")
             params.append(status)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        lim = f"LIMIT {int(limit)}" if limit is not None else ""
+        lim_clause = ""
+        if limit is not None:
+            lim_clause = "LIMIT ?"
+            params.append(max(0, int(limit)))
         sql = f"""
             SELECT t.*, ts.stats_json
             FROM trips t
             LEFT JOIN trip_stats ts ON ts.trip_id = t.id
             {where}
             ORDER BY t.started_at DESC
-            {lim}
+            {lim_clause}
         """
         rows = self.conn.execute(sql, params).fetchall()
         out: list[dict[str, Any]] = []
@@ -223,11 +320,11 @@ class Repository:
             SELECT t.*, ts.stats_json
             FROM trips t
             LEFT JOIN trip_stats ts ON ts.trip_id = t.id
-            WHERE t.id = ? OR t.id LIKE ?
+            WHERE t.id = ? OR t.id LIKE ? ESCAPE '\\'
             ORDER BY t.started_at DESC
             LIMIT 1
             """,
-            (trip_id_or_prefix, f"{trip_id_or_prefix}%"),
+            (trip_id_or_prefix, _escape_like_prefix(trip_id_or_prefix)),
         ).fetchone()
         if row is None:
             return None
@@ -242,32 +339,42 @@ class Repository:
         ).fetchall()
         return [(float(r["t"]), str(r["pid"]), float(r["value"])) for r in rows]
 
+    def get_trip_metric_values(self, trip_id: str, pid: str) -> list[float]:
+        rows = self.conn.execute(
+            "SELECT value FROM samples WHERE trip_id = ? AND pid = ? ORDER BY t ASC",
+            (trip_id, pid),
+        ).fetchall()
+        return [float(r["value"]) for r in rows]
+
     # --- Events & Trip Stats ---
 
     def replace_trip_events(self, trip_id: str, events: Sequence[dict[str, Any]]) -> None:
         now = utc_iso()
-        self.conn.execute("DELETE FROM events WHERE trip_id = ?", (trip_id,))
-        for ev in events:
-            self.conn.execute(
-                """
-                INSERT INTO events(
-                    id, trip_id, t_start, t_end, type, severity, details_json,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ev.get("id") or new_id(),
-                    trip_id,
-                    float(ev["t_start"]),
-                    float(ev["t_end"]),
-                    str(ev["type"]),
-                    float(ev.get("severity", 0.0)),
-                    json.dumps(ev.get("details") or {}),
-                    now,
-                    now,
-                ),
-            )
-        self.conn.commit()
+        with self.transaction():
+            self.conn.execute("DELETE FROM events WHERE trip_id = ?", (trip_id,))
+            if events:
+                self.conn.executemany(
+                    """
+                    INSERT INTO events(
+                        id, trip_id, t_start, t_end, type, severity, details_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            ev.get("id") or new_id(),
+                            trip_id,
+                            float(ev["t_start"]),
+                            float(ev["t_end"]),
+                            str(ev["type"]),
+                            float(ev.get("severity", 0.0)),
+                            json.dumps(ev.get("details") or {}),
+                            now,
+                            now,
+                        )
+                        for ev in events
+                    ],
+                )
 
     def get_trip_events(self, trip_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -295,7 +402,7 @@ class Repository:
             """,
             (trip_id, json.dumps(stats), algo_version, now),
         )
-        self.conn.commit()
+        self._maybe_commit()
 
     def get_trip_stats(self, trip_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -314,17 +421,20 @@ class Repository:
         metrics: dict[str, float],
     ) -> None:
         now = utc_iso()
-        self.conn.execute("DELETE FROM health_snapshots WHERE trip_id = ?", (trip_id,))
-        for metric, val in metrics.items():
-            self.conn.execute(
-                """
-                INSERT INTO health_snapshots(
-                    id, vehicle_id, trip_id, t, metric, value, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (new_id(), vehicle_id, trip_id, t_iso, metric, float(val), now, now),
-            )
-        self.conn.commit()
+        with self.transaction():
+            self.conn.execute("DELETE FROM health_snapshots WHERE trip_id = ?", (trip_id,))
+            if metrics:
+                self.conn.executemany(
+                    """
+                    INSERT INTO health_snapshots(
+                        id, vehicle_id, trip_id, t, metric, value, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (new_id(), vehicle_id, trip_id, t_iso, metric, float(val), now, now)
+                        for metric, val in metrics.items()
+                    ],
+                )
 
     def add_health_snapshot(
         self,
@@ -344,7 +454,7 @@ class Repository:
             """,
             (sid, vehicle_id, trip_id, t_iso, metric, float(value), now, now),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return sid
 
     def list_health_snapshots(
@@ -358,15 +468,25 @@ class Repository:
         if metric is not None:
             metric_clause = "AND metric = ?"
             params.append(metric)
-        lim = f"LIMIT {int(limit)}" if limit is not None else ""
+        lim_clause = ""
+        if limit is not None:
+            lim_clause = "LIMIT ?"
+            params.append(max(0, int(limit)))
         rows = self.conn.execute(
             f"""
             SELECT * FROM health_snapshots
             WHERE vehicle_id = ? {metric_clause}
             ORDER BY t ASC
-            {lim}
+            {lim_clause}
             """,
             params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_trip_health_snapshots(self, trip_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM health_snapshots WHERE trip_id = ? ORDER BY t ASC",
+            (trip_id,),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -399,7 +519,7 @@ class Repository:
                 """,
                 (seen_at, ff_json, now, existing["id"]),
             )
-            self.conn.commit()
+            self._maybe_commit()
             return False
 
         self.conn.execute(
@@ -411,7 +531,7 @@ class Repository:
             """,
             (new_id(), vehicle_id, code, kind, seen_at, seen_at, ff_json, now, now),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return True
 
     def mark_all_dtcs_cleared(self, vehicle_id: str, cleared_at: str) -> int:
@@ -424,7 +544,7 @@ class Repository:
             """,
             (cleared_at, now, vehicle_id),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return cur.rowcount
 
     def list_dtcs(self, vehicle_id: str, active_only: bool = False) -> list[dict[str, Any]]:
@@ -465,7 +585,7 @@ class Repository:
             """,
             (oid, vehicle_id, t_iso, float(odometer_km), ecu_distance_km, now, now),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return oid
 
     def list_odometer_readings(self, vehicle_id: str) -> list[dict[str, Any]]:
@@ -521,7 +641,7 @@ class Repository:
                 now,
             ),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return fid
 
     def update_fillup(
@@ -538,8 +658,8 @@ class Repository:
         notes: str | None = None,
     ) -> dict[str, Any] | None:
         row = self.conn.execute(
-            "SELECT * FROM fillups WHERE id = ? OR id LIKE ? ORDER BY t DESC LIMIT 1",
-            (fillup_id_or_prefix, f"{fillup_id_or_prefix}%"),
+            "SELECT * FROM fillups WHERE id = ? OR id LIKE ? ESCAPE '\\' ORDER BY t DESC LIMIT 1",
+            (fillup_id_or_prefix, _escape_like_prefix(fillup_id_or_prefix)),
         ).fetchone()
         if row is None:
             return None
@@ -582,7 +702,7 @@ class Repository:
                 cur["id"],
             ),
         )
-        self.conn.commit()
+        self._maybe_commit()
         updated = self.conn.execute("SELECT * FROM fillups WHERE id = ?", (cur["id"],)).fetchone()
         return dict(updated) if updated else None
 
@@ -605,24 +725,27 @@ class Repository:
     # --- Maintenance ---
 
     def seed_default_maintenance(self, vehicle_id: str) -> None:
-        count = self.conn.execute(
+        row = self.conn.execute(
             "SELECT COUNT(*) AS c FROM maintenance WHERE vehicle_id = ?",
             (vehicle_id,),
-        ).fetchone()["c"]
+        ).fetchone()
+        count = int(row["c"]) if row is not None else 0
         if count > 0:
             return
         now = utc_iso()
-        for item, interval_km, interval_days in DEFAULT_BREZZA_MAINTENANCE:
-            self.conn.execute(
+        with self.transaction():
+            self.conn.executemany(
                 """
                 INSERT INTO maintenance(
                     id, vehicle_id, item, interval_km, interval_days,
                     last_done_km, last_done_at, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
                 """,
-                (new_id(), vehicle_id, item, interval_km, interval_days, now, now),
+                [
+                    (new_id(), vehicle_id, item, interval_km, interval_days, now, now)
+                    for item, interval_km, interval_days in DEFAULT_BREZZA_MAINTENANCE
+                ],
             )
-        self.conn.commit()
 
     def list_maintenance(self, vehicle_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -658,7 +781,7 @@ class Repository:
                 """,
                 (done_km, done_at, interval_km, interval_days, now, mid),
             )
-            self.conn.commit()
+            self._maybe_commit()
             return mid
 
         mid = new_id()
@@ -681,5 +804,5 @@ class Repository:
                 now,
             ),
         )
-        self.conn.commit()
+        self._maybe_commit()
         return mid

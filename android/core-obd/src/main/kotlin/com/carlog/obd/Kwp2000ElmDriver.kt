@@ -100,10 +100,11 @@ object ObdFrameParser {
         }
 
         if (seqChunks.isNotEmpty()) {
-            val total = seqChunks.sumOf { it.second.size }
+            val orderedChunks = orderAndVerifyIsoTpChunks(seqChunks) ?: return emptyList()
+            val total = orderedChunks.sumOf { it.second.size }
             val buf = ByteArray(total)
             var pos = 0
-            for ((_, chunk) in seqChunks) {
+            for ((_, chunk) in orderedChunks) {
                 chunk.copyInto(buf, destinationOffset = pos)
                 pos += chunk.size
             }
@@ -118,22 +119,59 @@ object ObdFrameParser {
         return singleFrames
     }
 
+    private fun orderAndVerifyIsoTpChunks(chunks: List<Pair<Int, ByteArray>>): List<Pair<Int, ByteArray>>? {
+        if (chunks.size <= 1) return chunks
+        val distinctIndices = chunks.map { it.first }.distinct()
+        val ordered = if (distinctIndices.size == chunks.size) {
+            // Single 0..15 sequence window: sort to tolerate out-of-order frames
+            chunks.sortedBy { it.first }
+        } else {
+            // Wrapped >16 frame sequence: preserve arrival order
+            chunks
+        }
+        for (i in 1 until ordered.size) {
+            val expectedSeq = (ordered[i - 1].first + 1) and 0x0F
+            if (ordered[i].first != expectedSeq) {
+                return null
+            }
+        }
+        return ordered
+    }
+
     /**
-     * Unwraps ISO 14230-4 KWP2000 ATH1 frame: `<fmt=0x80|len> <tgt=0xF1> <src=0x11> <payload...> <csum>`.
+     * Unwraps ISO 14230-4 KWP2000 ATH1 frame and verifies the additive checksum byte:
+     * - 3-byte header: `<fmt=0x80|len> <tgt=0xF1> <src> <payload...> <csum>`
+     * - 4-byte header: `<fmt=0x80> <tgt=0xF1> <src> <len> <payload...> <csum>`
      * Example verified on Brezza: `84 F1 11 41 0C 10 C8 AB` -> `41 0C 10 C8`.
+     * Returns an empty array if the KWP2000 header matches structurally but the checksum fails.
      */
     private fun unwrapKwpHeaderIfPresent(raw: ByteArray): ByteArray {
         if (raw.size >= 5) {
             val fmt = raw[0].toInt() and 0xFF
             val tgt = raw[1].toInt() and 0xFF
             if ((fmt and 0xC0) == 0x80 && tgt == 0xF1) {
-                val len = fmt and 0x3F
-                if (len > 0 && raw.size == 3 + len + 1) {
-                    return raw.copyOfRange(3, 3 + len)
+                val lenInFmt = fmt and 0x3F
+                if (lenInFmt > 0 && raw.size == 3 + lenInFmt + 1) {
+                    return if (hasValidKwpChecksum(raw)) raw.copyOfRange(3, 3 + lenInFmt) else ByteArray(0)
+                }
+                if (lenInFmt == 0 && raw.size >= 6) {
+                    val extLen = raw[3].toInt() and 0xFF
+                    if (extLen > 0 && raw.size == 4 + extLen + 1) {
+                        return if (hasValidKwpChecksum(raw)) raw.copyOfRange(4, 4 + extLen) else ByteArray(0)
+                    }
                 }
             }
         }
         return raw
+    }
+
+    private fun hasValidKwpChecksum(frame: ByteArray): Boolean {
+        if (frame.size < 2) return false
+        var sum = 0
+        for (i in 0 until frame.size - 1) {
+            sum += frame[i].toInt() and 0xFF
+        }
+        return (sum and 0xFF) == (frame.last().toInt() and 0xFF)
     }
 
     private fun isNegativeResponse(payload: ByteArray): Boolean =
@@ -169,7 +207,7 @@ object ObdFrameParser {
         }
         val d1 = (b1 ushr 4) and 0x03
         val d2 = b1 and 0x0F
-        return "%c%d%X%02X".format(prefix, d1, d2, b2 and 0xFF)
+        return "%c%d%X%02X".format(java.util.Locale.US, prefix, d1, d2, b2 and 0xFF)
     }
 
     fun parseDtcPayload(payload: ByteArray, expectedService: Int): List<String> {
@@ -264,6 +302,15 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
     var initInfo: ElmInitInfo? = null
         private set
 
+    private suspend inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
     suspend fun initialize(protocol: String = "5", adaptiveTiming: Boolean = true): ElmInitInfo {
         if (!transport.isOpen) transport.open()
         val banner = transport.sendCommand("ATZ", timeoutMs = 4000L)
@@ -278,8 +325,8 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
                 // Optional on replay logs recorded before ATAT2
             }
         }
-        val protoDesc = runCatching { transport.sendCommand("ATDP", 2000L).trim() }.getOrDefault("ISO 14230-4 (KWP FAST)")
-        val protoNum = runCatching { transport.sendCommand("ATDPN", 2000L).trim() }.getOrDefault(protocol)
+        val protoDesc = runCatchingCancellable { transport.sendCommand("ATDP", 2000L).trim() }.getOrDefault("ISO 14230-4 (KWP FAST)")
+        val protoNum = runCatchingCancellable { transport.sendCommand("ATDPN", 2000L).trim() }.getOrDefault(protocol)
         return ElmInitInfo(adapterId, protoDesc, protoNum).also { initInfo = it }
     }
 
@@ -288,7 +335,7 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
 
     suspend fun queryMode01Pids(pids: List<Int>): Map<String, Double> {
         if (pids.isEmpty()) return emptyMap()
-        val cmd = "01" + pids.joinToString("") { "%02X".format(it) }
+        val cmd = "01" + pids.joinToString("") { "%02X".format(java.util.Locale.US, it) }
         val timeout = if (pids.size == 1 && pids.first() == 0x00) 6500L else 3000L
         val resp = transport.sendCommand(cmd, timeoutMs = timeout)
         val merged = linkedMapOf<String, Double>()
@@ -301,7 +348,7 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
     }
 
     suspend fun queryCode(code: String): Map<String, Double> {
-        val upper = code.uppercase()
+        val upper = code.uppercase(java.util.Locale.US)
         if (upper == "ATRV") {
             val v = readVoltage()
             return if (v != null) mapOf("battery_v" to v) else emptyMap()
@@ -314,10 +361,10 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
     }
 
     suspend fun readCalibrationId(): String? =
-        runCatching { ObdFrameParser.parseCalibrationId0904(transport.sendCommand("0904", 3500L)) }.getOrNull()
+        runCatchingCancellable { ObdFrameParser.parseCalibrationId0904(transport.sendCommand("0904", 3500L)) }.getOrNull()
 
     suspend fun readReadiness(): ReadinessReport? {
-        val resp = runCatching { transport.sendCommand("0101", 3000L) }.getOrNull() ?: return null
+        val resp = runCatchingCancellable { transport.sendCommand("0101", 3000L) }.getOrNull() ?: return null
         for (p in ObdFrameParser.parsePayloads(resp)) {
             if (p.size >= 6 && (p[0].toInt() and 0xFF) == 0x41 && (p[1].toInt() and 0xFF) == 0x01) {
                 return ObdFrameParser.parseReadiness0101(p.copyOfRange(2, 6))
@@ -329,7 +376,7 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
     suspend fun readAllDtcs(): List<DtcEntry> {
         val out = mutableListOf<DtcEntry>()
         for ((cmd, sid, kind) in listOf(Triple("03", 0x43, "stored"), Triple("07", 0x47, "pending"))) {
-            val resp = runCatching { transport.sendCommand(cmd, 3000L) }.getOrNull() ?: continue
+            val resp = runCatchingCancellable { transport.sendCommand(cmd, 3000L) }.getOrNull() ?: continue
             val seen = mutableSetOf<String>()
             for (p in ObdFrameParser.parsePayloads(resp)) {
                 for (code in ObdFrameParser.parseDtcPayload(p, sid)) {
@@ -345,7 +392,7 @@ class Kwp2000ElmDriver(val transport: ObdTransport) {
     suspend fun clearDtcs(): Boolean {
         val resp = transport.sendCommand("04", timeoutMs = 3500L)
         return ObdFrameParser.parsePayloads(resp).any { it.isNotEmpty() && (it[0].toInt() and 0xFF) == 0x44 } ||
-            resp.uppercase().contains("OK")
+            resp.uppercase(java.util.Locale.US).contains("OK")
     }
 }
 

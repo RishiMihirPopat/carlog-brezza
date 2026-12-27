@@ -35,7 +35,7 @@ class Kwp2000AndReplayTest {
     }
 
     @Test
-    fun parsesDtcPayloadsAndTripLifecycleMachine() {
+    fun parsesDtcPayloadsAndTripLifecycleMachine() = kotlinx.coroutines.test.runTest {
         val dtcs = ObdFrameParser.parseDtcPayload(ObdFrameParser.hexToBytes("430204010299"), 0x43)
         assertThat(dtcs).containsExactly("P0401", "P0299").inOrder()
 
@@ -92,13 +92,57 @@ class Kwp2000AndReplayTest {
     }
 
     @Test
-    fun replaysRealLiveBrezzaProbeJsonlCapture() {
-        val rawDir = File("../data/raw")
-        val liveLog = rawDir.listFiles { f -> f.name.startsWith("brezza_deep_probe_") && f.extension == "jsonl" }
-            ?.maxByOrNull { it.lastModified() }
-        if (liveLog == null || !liveLog.isFile) return // Skip only if fixture not present
+    fun validatesKwp2000ChecksumsFourByteHeadersAndIsoTpSequenceOrdering() {
+        // Bad KWP2000 checksum (last byte AB -> AC) must be rejected
+        assertThat(ObdFrameParser.parsePayloads("84 F1 11 41 0C 10 C8 AC")).isEmpty()
 
-        val replay = JsonlReplayTransport(liveLog.readLines())
+        // Valid 4-byte KWP2000 header (fmt=0x80, tgt=0xF1, src=0x11, len=0x04, payload=41 0C 10 C8)
+        // Checksum = (0x80 + 0xF1 + 0x11 + 0x04 + 0x41 + 0x0C + 0x10 + 0xC8) & 0xFF = 0xAB
+        val fourByte = ObdFrameParser.parsePayloads("80 F1 11 04 41 0C 10 C8 AB")
+        assertThat(fourByte).hasSize(1)
+        assertThat(ObdFrameParser.decodeMode01Payload(fourByte[0])["rpm"]).isWithin(0.01).of(1074.0)
+
+        // Corrupt 4-byte KWP2000 header checksum rejected
+        assertThat(ObdFrameParser.parsePayloads("80 F1 11 04 41 0C 10 C8 FF")).isEmpty()
+
+        // Out-of-order ISO-TP multi-frame (0:, 2:, 1:) is sorted back into order before reassembly
+        val outOfOrder = "00B\n0: 41 0C 10 C8 0D\n2: 00\n1: 32 04 80 05 78"
+        val reassembled = ObdFrameParser.parsePayloads(outOfOrder)
+        assertThat(reassembled).hasSize(1)
+        val decoded = ObdFrameParser.decodeMode01Payload(reassembled[0])
+        assertThat(decoded["rpm"]).isWithin(0.01).of(1074.0)
+        assertThat(decoded["speed_kmh"]).isWithin(0.01).of(50.0)
+
+        // ISO-TP multi-frame with missing sequence chunk (0:, 2: without 1:) must be rejected
+        val missingChunk = "00B\n0: 41 0C 10 C8 0D\n2: 00"
+        assertThat(ObdFrameParser.parsePayloads(missingChunk)).isEmpty()
+    }
+
+    @Test
+    fun jsonlReplayTransportSkipsTruncatedTrailingLine() {
+        val replay = JsonlReplayTransport(
+            listOf(
+                """{"t": 1000.0, "cmd": "ATRV", "resp": "12.6V"}""",
+                """{"t": 1001.0, "cmd": "010C", "resp": "410C10C8"}""",
+                """{"t": 1002.0, "cmd": "010D", "resp": "410D""", // truncated by sudden power loss
+            )
+        )
+        assertThat(replay.allRecords).hasSize(2)
+        assertThat(replay.skippedMalformedLines).isEqualTo(1)
+    }
+
+    @Test
+    fun replaysRealLiveBrezzaProbeJsonlCapture() {
+        val rawDir = listOf(File("../../data/raw"), File("../data/raw")).firstOrNull { it.isDirectory }
+        val liveLog = rawDir?.listFiles { f -> f.name.startsWith("brezza_deep_probe_") && f.extension == "jsonl" }
+            ?.maxByOrNull { it.lastModified() }
+        org.junit.Assume.assumeTrue(
+            "Optional local live capture not present in data/raw",
+            liveLog != null && liveLog.isFile,
+        )
+        val logFile = liveLog!!
+
+        val replay = JsonlReplayTransport(logFile.readLines())
         val decodedMetrics = mutableSetOf<String>()
         for (rec in replay.allRecords) {
             val cmd = rec.cmd.trim().uppercase()
@@ -112,5 +156,34 @@ class Kwp2000AndReplayTest {
             "rpm", "speed_kmh", "engine_load_pct", "coolant_c", "map_kpa",
             "maf_gps", "rail_pressure_kpa", "egr_cmd_pct", "baro_kpa", "ecu_voltage_v", "pedal_pct", "pedal_e_pct",
         )
+    }
+
+    @Test
+    fun driverPropagatesCancellationExceptionInsteadOfSwallowing() = kotlinx.coroutines.test.runTest {
+        val cancellingTransport = object : ObdTransport {
+            override val isOpen: Boolean = true
+            override suspend fun open() {}
+            override suspend fun close() {}
+            override suspend fun sendCommand(cmd: String, timeoutMs: Long): String {
+                throw kotlinx.coroutines.CancellationException("cancelled in test")
+            }
+        }
+        val driver = Kwp2000ElmDriver(cancellingTransport)
+
+        var calCancelled = false
+        try {
+            driver.readCalibrationId()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            calCancelled = true
+        }
+        assertThat(calCancelled).isTrue()
+
+        var dtcCancelled = false
+        try {
+            driver.readAllDtcs()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            dtcCancelled = true
+        }
+        assertThat(dtcCancelled).isTrue()
     }
 }

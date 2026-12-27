@@ -6,10 +6,12 @@ import com.carlog.model.FullTripStats
 import com.carlog.model.GpsSample
 import com.carlog.model.ImuSample
 import com.carlog.model.SamplePoint
+import com.carlog.model.TripRouteTrace
 
 data class TripAnalysisResult(
     val stats: FullTripStats,
     val events: List<DrivingEventRecord>,
+    val routeTrace: TripRouteTrace = TripRouteTrace(emptyList()),
 )
 
 /**
@@ -28,6 +30,9 @@ object BrezzaTripAnalyticsPipeline {
         preCrankMinV: Double? = null,
     ): TripAnalysisResult {
         val grid = SeriesMath.resampleToGrid(samples, gpsSamples, imuSamples, dtS = 0.25)
+        val hasObdTelemetry = samples.any {
+            it.pid == "rpm" || it.pid == "speed_kmh" || it.pid == "engine_load_pct"
+        }
 
         val core = TripSummaryAndTerrainAnalyzer.analyze(grid, obdDistanceFactor)
 
@@ -72,6 +77,16 @@ object BrezzaTripAnalyticsPipeline {
             brezzaCfg = config,
         )
 
+        val routeTrace = TripRouteBuilder.buildRouteTrace(
+            grid = grid,
+            gpsSamples = gpsSamples,
+            fuelRateLph = fuelOut.rateLphAtStep,
+            gearAtStep = drivetrainOut.gearAtStep,
+            events = allEvents,
+            hasObdTelemetry = hasObdTelemetry,
+        )
+        val routePreview = TripRouteBuilder.buildRoutePreview(routeTrace)
+
         val updatedFactor = if (core.distanceSource == "gps_fused" && core.rawObdDistanceKm >= 2.0) {
             (core.distanceKm / core.rawObdDistanceKm).coerceIn(0.85, 1.15)
         } else {
@@ -87,8 +102,60 @@ object BrezzaTripAnalyticsPipeline {
                 engineHealth = healthSnap,
                 virtualDyno = dynoSummary,
                 distanceCorrectionFactor = SeriesMath.round3(updatedFactor),
+                routePreview = routePreview,
             ),
             events = allEvents,
+            routeTrace = routeTrace,
+        )
+    }
+
+    /**
+     * Fast on-demand route fusion for TripDetailScreen without running health drift or dyno passes.
+     */
+    fun buildRouteTraceForTrip(
+        samples: List<SamplePoint>,
+        gpsSamples: List<GpsSample>,
+        events: List<DrivingEventRecord> = emptyList(),
+        config: BrezzaConfig = BrezzaConfig(),
+        fuelCoeffs: CalibratedFuelCoeffs? = null,
+        priorGearRatios: List<Double>? = null,
+        maxPoints: Int = 800,
+    ): TripRouteTrace {
+        if (gpsSamples.isEmpty()) return TripRouteTrace(emptyList())
+        val hasObdTelemetry = samples.any {
+            it.pid == "rpm" || it.pid == "speed_kmh" || it.pid == "engine_load_pct"
+        }
+        val grid = SeriesMath.resampleToGrid(samples, gpsSamples, emptyList(), dtS = 0.25)
+        val fuelRateLph: DoubleArray
+        val gearAtStep: IntArray
+        if (hasObdTelemetry) {
+            val core = TripSummaryAndTerrainAnalyzer.analyze(grid, 1.0)
+            val fuelOut = DieselFuelAndAirAnalyzer.analyze(
+                grid = grid,
+                settings = config.fuelSettings,
+                coeffs = fuelCoeffs,
+                distanceKm = core.distanceKm,
+            )
+            val drivetrainOut = ManualDrivetrainAndCruiseAnalyzer.analyze(
+                grid = grid,
+                cfg = config.behaviour,
+                fuelRateLph = fuelOut.rateLphAtStep,
+                priorRatios = priorGearRatios,
+            )
+            fuelRateLph = fuelOut.rateLphAtStep
+            gearAtStep = drivetrainOut.gearAtStep
+        } else {
+            fuelRateLph = DoubleArray(grid.size)
+            gearAtStep = IntArray(grid.size)
+        }
+        return TripRouteBuilder.buildRouteTrace(
+            grid = grid,
+            gpsSamples = gpsSamples,
+            fuelRateLph = fuelRateLph,
+            gearAtStep = gearAtStep,
+            events = events,
+            hasObdTelemetry = hasObdTelemetry,
+            maxPoints = maxPoints,
         )
     }
 }

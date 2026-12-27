@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import logging
 import re
 
 from carlog.obd.pids import (
@@ -14,6 +15,8 @@ from carlog.obd.pids import (
     parse_supported_bitmap,
 )
 from carlog.obd.transport import Transport, TransportError
+
+logger = logging.getLogger(__name__)
 
 ERROR_TOKENS: tuple[str, ...] = (
     "NO DATA",
@@ -52,7 +55,7 @@ def parse_isotp_payloads(raw_response: str) -> list[bytes]:
     - 'SEARCHING...' banner lines before valid hex data
     - Spaces On ('41 0C 1A F8') and Spaces Off ('410C1AF8')
     - Optional CAN headers when ATH1 is active ('7E8 04 41 0C 1A F8' or '7E804410C1AF8')
-    - ISO-TP multi-frame lines ('014\\n0: 49 02 01 ...\\n1: ...\\n2: ...')
+    - ISO-TP multi-frame lines ('014\\n0: 49 02 01 ...\\n1: ...\\n2: ...') with sequence validation
     - Multiple single-frame responses from different ECUs (returns one bytes entry per frame)
     """
     if not raw_response:
@@ -117,8 +120,16 @@ def parse_isotp_payloads(raw_response: str) -> list[bytes]:
             single_frames.append(bytes.fromhex(compact))
 
     if seq_chunks:
+        ordered = sorted(seq_chunks, key=lambda item: item[0])
+        # Reject corrupt/missing consecutive ISO-TP frames when sequence numbers don't start at 0
+        # or have a gap (for standard non-wrapped <= 16-frame transfers).
+        if len(ordered) <= 16:
+            seq_nums = [idx for idx, _ in ordered]
+            if seq_nums != list(range(len(ordered))):
+                logger.debug("Rejecting ISO-TP multi-frame with discontinuous sequences: %s", seq_nums)
+                return single_frames
         reassembled = bytearray()
-        for _idx, chunk in seq_chunks:
+        for _idx, chunk in ordered:
             reassembled.extend(chunk)
         if expected_len is not None and len(reassembled) > expected_len:
             reassembled = reassembled[:expected_len]
@@ -257,7 +268,8 @@ class ELM327:
                     f"01{base:02X}",
                     timeout_s=7.0 if base == 0x00 else 3.5,
                 )
-            except TransportError:
+            except TransportError as exc:
+                logger.debug("Mode 01 bitmap 01%02X discovery stopped: %s", base, exc)
                 break
             found_any = False
             for payload in parse_isotp_payloads(resp):
@@ -272,7 +284,8 @@ class ELM327:
         """Read 17-character VIN via Mode 09 PID 02."""
         try:
             resp = self.transport.send_command("0902", timeout_s=3.0)
-        except TransportError:
+        except TransportError as exc:
+            logger.debug("VIN query (0902) failed: %s", exc)
             return None
         for payload in parse_isotp_payloads(resp):
             idx = payload.find(b"\x49\x02")

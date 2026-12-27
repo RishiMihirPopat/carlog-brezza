@@ -22,8 +22,13 @@ def compute_distance_correction_factor(
         e0 = tr.get("ecu_dist_start_km")
         e1 = tr.get("ecu_dist_end_km")
         raw_d = None
-        if tr.get("stats") and isinstance(tr["stats"], dict):
-            raw_d = tr["stats"].get("raw_distance_km")
+        stats = tr.get("stats")
+        if isinstance(stats, dict):
+            trip_stats = stats.get("trip")
+            if isinstance(trip_stats, dict):
+                raw_d = trip_stats.get("raw_distance_km")
+            if raw_d is None:
+                raw_d = stats.get("raw_distance_km")
         if raw_d is None:
             raw_d = tr.get("distance_km")
         if e0 is not None and e1 is not None and raw_d is not None:
@@ -89,20 +94,29 @@ def estimate_odometer_km(
     vehicle_id: str,
     at_iso: str | None = None,
     current_ecu_dist_km: float | None = None,
+    *,
+    readings: list[dict[str, Any]] | None = None,
+    confirmed_fillups: list[dict[str, Any]] | None = None,
+    trips_asc: list[dict[str, Any]] | None = None,
 ) -> tuple[float | None, str]:
     """Estimate vehicle odometer at `at_iso` (or latest) without manual typing every time.
 
     Returns (odometer_km, source_kind) where source_kind is 'entered' or 'estimated'.
     """
-    readings = repo.list_odometer_readings(vehicle_id)
+    odo_readings = readings if readings is not None else repo.list_odometer_readings(vehicle_id)
+    all_confirmed = (
+        confirmed_fillups
+        if confirmed_fillups is not None
+        else repo.list_fillups(vehicle_id, status="confirmed")
+    )
     fillups = [
         f
-        for f in repo.list_fillups(vehicle_id, status="confirmed")
+        for f in all_confirmed
         if f.get("odometer_km") is not None and f.get("odometer_source") == "entered"
     ]
 
     anchors: list[tuple[str, float, float | None]] = [
-        (str(r["t"]), float(r["odometer_km"]), r.get("ecu_distance_km")) for r in readings
+        (str(r["t"]), float(r["odometer_km"]), r.get("ecu_distance_km")) for r in odo_readings
     ]
     for f in fillups:
         anchors.append((str(f["t"]), float(f["odometer_km"]), None))
@@ -118,8 +132,9 @@ def estimate_odometer_km(
         anchor_t, anchor_odo, anchor_ecu = anchors[-1]
 
     # Prefer exact PID 0131 delta when available (captures unlogged drives automatically!)
-    trips_desc = repo.list_trips(vehicle_id)
-    trips_asc = list(reversed(trips_desc))
+    if trips_asc is None:
+        trips_desc = repo.list_trips(vehicle_id)
+        trips_asc = list(reversed(trips_desc))
 
     if current_ecu_dist_km is None:
         relevant_trips = [

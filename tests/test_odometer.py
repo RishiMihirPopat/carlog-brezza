@@ -43,7 +43,21 @@ def test_odometer_estimation_captures_unlogged_km_via_pid31() -> None:
 
 
 def test_distance_correction_factor() -> None:
-    # ECU distance is 4% higher than raw speed integral across trips
+    # ECU distance is 4% higher than raw speed integral across trips.
+    # Even if distance_km was already scaled on a prior pass, nested stats.trip.raw_distance_km must be used.
+    trips = [
+        {
+            "ecu_dist_start_km": 1000.0,
+            "ecu_dist_end_km": 1052.0,
+            "distance_km": 52.0,  # already scaled from previous pass
+            "stats": {"trip": {"raw_distance_km": 50.0}},
+        }
+    ]
+    factor = compute_distance_correction_factor(trips)
+    assert factor == pytest.approx(1.04, abs=0.001)
+
+
+def test_distance_correction_factor_legacy_flat_stats_fallback() -> None:
     trips = [
         {
             "ecu_dist_start_km": 1000.0,

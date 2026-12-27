@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import logging
+from typing import Any
 
 from carlog.obd.elm327 import ELM327
 from carlog.obd.pids import PID_BY_CODE, STANDARD_PIDS, PIDSpec, PollTier
 from carlog.obd.transport import TransportError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -38,9 +42,13 @@ class TieredPoller:
 
         all_specs: list[PIDSpec] = []
         for spec in STANDARD_PIDS:
-            if spec.mode == 1 and spec.pid is not None:
-                if supported_mode01 is not None and spec.pid not in supported_mode01:
-                    continue
+            if (
+                spec.mode == 1
+                and spec.pid is not None
+                and supported_mode01 is not None
+                and spec.pid not in supported_mode01
+            ):
+                continue
             all_specs.append(spec)
 
         for cspec in custom_specs:
@@ -87,6 +95,7 @@ class TieredPoller:
                 ts = self._time_fn()
                 if not decoded and len(pids) > 1:
                     # Fallback to single-PID queries if adapter/ECU rejects multi-PID
+                    logger.info("Multi-PID query returned empty; falling back to single-PID polling")
                     self._multi_pid_failed = True
                     for s in chunk:
                         samples.extend(self._poll_single(s))
@@ -121,7 +130,8 @@ class TieredPoller:
             try:
                 res = self.elm.query_code(spec.code)
                 out.update(res)
-            except TransportError:
+            except TransportError as exc:
+                logger.debug("Per-trip PID %s query failed: %s", spec.code, exc)
                 continue
         return out
 
@@ -155,7 +165,7 @@ class TieredPoller:
         return None
 
 
-def custom_specs_from_capabilities(capabilities: dict | None) -> list[PIDSpec]:
+def custom_specs_from_capabilities(capabilities: dict[str, Any] | None) -> list[PIDSpec]:
     """Build custom Mode 22 PIDSpecs discovered during Phase 0 probe, if any."""
     if not capabilities:
         return []

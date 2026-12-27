@@ -29,10 +29,27 @@ object TripSummaryAndTerrainAnalyzer {
 
         val dtS = grid.dtS
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
-        val rpm = grid.col("rpm") ?: DoubleArray(grid.size) { if (speed[it] >= 1.0) 1500.0 else 760.0 }
-        val durationS = maxOf(dtS, grid.t.last() - grid.t.first() + dtS)
+        val rpmCol = grid.col("rpm")
+        val hasRpm = rpmCol != null
+        val rpm = rpmCol ?: DoubleArray(grid.size)
 
-        val rawObdKm = speed.sumOf { it.coerceAtLeast(0.0) / 3600.0 } * dtS
+        // Trim trailing engine-off grace samples (rpm == 0 and stationary) matching Python trip_stats.py
+        var lastActiveIdx = grid.size - 1
+        while (lastActiveIdx > 0) {
+            val v = speed[lastActiveIdx].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+            val r = rpm[lastActiveIdx].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+            if (r > 0.0 || v >= 1.0) break
+            lastActiveIdx--
+        }
+        val activeLen = lastActiveIdx + 1
+        val durationS = maxOf(dtS, grid.t[lastActiveIdx] - grid.t.first() + dtS)
+
+        var rawObdKm = 0.0
+        for (i in 0 until activeLen) {
+            val v = speed[i]
+            if (v.isFinite()) rawObdKm += v.coerceAtLeast(0.0) / 3600.0
+        }
+        rawObdKm *= dtS
         val gpsKm = computeGpsTrackKm(grid)
 
         val (distanceKm, distSource) = if (gpsKm >= 0.15 && (rawObdKm < 0.05 || (gpsKm / rawObdKm) in 0.70..1.35)) {
@@ -50,24 +67,28 @@ object TripSummaryAndTerrainAnalyzer {
         var highwayMovingSteps = 0
         val bandCounts = IntArray(SPEED_BANDS.size)
 
-        for (i in 0 until grid.size) {
-            val v = speed[i].coerceAtLeast(0.0)
-            val r = rpm[i].coerceAtLeast(0.0)
+        for (i in 0 until activeLen) {
+            val v = speed[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+            val r = rpm[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
             if (v > maxSpeed) maxSpeed = v
-            if (r > maxRpm) maxRpm = r
-            if (r > 0.0) {
-                rpmSum += r
-                rpmCount++
+            if (hasRpm) {
+                if (r > maxRpm) maxRpm = r
+                if (r > 0.0) {
+                    rpmSum += r
+                    rpmCount++
+                }
             }
             if (v >= 1.0) movingSteps++
-            if (v < 1.0 && r > 300.0) idleSteps++
+            if (v < 1.0 && (if (hasRpm) r > 300.0 else true)) idleSteps++
             if (v >= 70.0) highwayMovingSteps++
 
-            for (b in SPEED_BANDS.indices) {
-                val (_, lo, hi) = SPEED_BANDS[b]
-                if (v >= lo && v < hi) {
-                    bandCounts[b]++
-                    break
+            if ((hasRpm && r > 0.0) || (!hasRpm) || v >= 1.0) {
+                for (b in SPEED_BANDS.indices) {
+                    val (_, lo, hi) = SPEED_BANDS[b]
+                    if (v >= lo && v < hi) {
+                        bandCounts[b]++
+                        break
+                    }
                 }
             }
         }

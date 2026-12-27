@@ -37,19 +37,19 @@ def test_replay_jsonl_is_100_percent_deterministic() -> None:
     stats_runs = []
     for _ in range(2):
         cfg = AppConfig()
-        repo = Repository(open_db(":memory:"))
-        vid = repo.ensure_default_vehicle(cfg.vehicle)
-        trip_ids = replay_jsonl_file(
-            fixture,
-            cfg=cfg,
-            repo=repo,
-            vehicle_id=vid,
-            on_trip_complete=lambda tid: analyze_and_store_trip(tid, cfg, repo),
-        )
-        assert len(trip_ids) == 1
-        st = repo.get_trip_stats(trip_ids[0])
-        assert st is not None
-        stats_runs.append(st)
+        with Repository(open_db(":memory:")) as repo:
+            vid = repo.ensure_default_vehicle(cfg.vehicle)
+            trip_ids = replay_jsonl_file(
+                fixture,
+                cfg=cfg,
+                repo=repo,
+                vehicle_id=vid,
+                on_trip_complete=lambda tid, c=cfg, r=repo: analyze_and_store_trip(tid, c, r),
+            )
+            assert len(trip_ids) == 1
+            st = repo.get_trip_stats(trip_ids[0])
+            assert st is not None
+            stats_runs.append(st)
 
     assert stats_runs[0] == stats_runs[1]
     assert stats_runs[0]["trip"]["distance_km"] > 0.5

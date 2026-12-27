@@ -90,15 +90,21 @@ class SerialTransport(Transport):
     def is_open(self) -> bool:
         return self._ser is not None and bool(self._ser.is_open)
 
+    MAX_RESPONSE_BYTES = 16_384
+
     def send_command(self, cmd: str, timeout_s: float | None = None) -> str:
         if self._ser is None or not self._ser.is_open:
             raise TransportError("Transport is not open")
 
         effective_timeout = self.timeout_s if timeout_s is None else timeout_s
         try:
+            payload = (cmd.strip() + "\r").encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise TransportError(f"Non-ASCII command rejected: {cmd!r}") from exc
+
+        try:
             if self._ser.in_waiting:
                 self._ser.reset_input_buffer()
-            payload = (cmd.strip() + "\r").encode("ascii")
             self._ser.write(payload)
             self._ser.flush()
         except (serial.SerialException, OSError) as exc:
@@ -110,7 +116,13 @@ class SerialTransport(Transport):
         try:
             while time.monotonic() < deadline:
                 waiting = self._ser.in_waiting
-                chunk = self._ser.read(waiting if waiting > 0 else 1)
+                remaining_cap = self.MAX_RESPONSE_BYTES - len(buf)
+                if remaining_cap <= 0:
+                    raise TransportError(
+                        f"Response exceeded {self.MAX_RESPONSE_BYTES} bytes on {self.port} for {cmd!r}"
+                    )
+                read_n = min(waiting if waiting > 0 else 1, remaining_cap)
+                chunk = self._ser.read(read_n)
                 if chunk:
                     buf.extend(chunk)
                     if b">" in chunk:

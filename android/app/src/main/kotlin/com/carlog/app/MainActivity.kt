@@ -17,44 +17,61 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material.icons.filled.HealthAndSafety
-import androidx.compose.material.icons.filled.LocalGasStation
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.carlog.app.service.DriveSessionForegroundService
+import com.carlog.app.service.RecordingMode
 import com.carlog.app.ui.CarLogViewModel
-import com.carlog.app.ui.HealthScreen
+import com.carlog.app.ui.HealthAndMileageScreen
+import com.carlog.app.ui.HomeScreen
 import com.carlog.app.ui.LiveDashboardScreen
-import com.carlog.app.ui.MileageScreen
 import com.carlog.app.ui.SettingsScreen
 import com.carlog.app.ui.TripDetailScreen
-import com.carlog.app.ui.TripsScreen
+import com.carlog.app.ui.TripDetailUiState
+import com.carlog.app.ui.theme.BgCanvas
+import com.carlog.app.ui.theme.BgCard
+import com.carlog.app.ui.theme.BgCardAlt
 import com.carlog.app.ui.theme.CarLogTheme
+import com.carlog.app.ui.theme.TextMuted
+import com.carlog.app.ui.theme.TextPrimary
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.regex.Pattern
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CarLogViewModel by viewModels()
+    private val pendingTripDeepLink = MutableStateFlow<String?>(null)
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -78,21 +95,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestCorePermissions()
         startObservingObdPresenceIfAssociated()
-
-        val initialTripId = intent?.getStringExtra("open_trip_id")
+        consumeTripDeepLink(intent)
 
         setContent {
             CarLogTheme {
                 val navController = rememberNavController()
                 val snackbarHostState = remember { SnackbarHostState() }
-                val banner by viewModel.statusBanner.collectAsState()
-                val trips by viewModel.trips.collectAsState()
-                val mileage by viewModel.mileageState.collectAsState()
-                val health by viewModel.healthState.collectAsState()
-                val config by viewModel.config.collectAsState()
-                val recorder by viewModel.recorderStatus.collectAsState()
-                val liveTelemetry by viewModel.liveTelemetry.collectAsState()
-                val isDemoRunning by viewModel.isDemoRunning.collectAsState()
+                val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
+                val deepLinkTripId by pendingTripDeepLink.collectAsStateWithLifecycle()
+                var insightsSubTab by rememberSaveable { mutableIntStateOf(0) }
 
                 LaunchedEffect(banner) {
                     banner?.let {
@@ -101,49 +112,122 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(initialTripId) {
-                    if (!initialTripId.isNullOrBlank()) {
-                        navController.navigate("trip/$initialTripId")
+                LaunchedEffect(deepLinkTripId) {
+                    val tid = deepLinkTripId
+                    if (!tid.isNullOrBlank()) {
+                        pendingTripDeepLink.value = null
+                        navController.navigate("trip/$tid") {
+                            launchSingleTop = true
+                        }
                     }
                 }
 
                 val backStack by navController.currentBackStackEntryAsState()
-                val route = backStack?.destination?.route ?: "trips"
+                val route = backStack?.destination?.route ?: "home"
+
+                val navigateTab: (String) -> Unit = remember(navController) {
+                    { targetRoute ->
+                        navController.navigate(targetRoute) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                }
+
+                val toggleObdRecorder: () -> Unit = remember(viewModel) {
+                    {
+                        val rec = viewModel.recorderStatus.value
+                        if (rec.running && rec.mode == RecordingMode.OBD_AND_GPS) {
+                            DriveSessionForegroundService.stop(this@MainActivity)
+                        } else {
+                            DriveSessionForegroundService.start(this@MainActivity)
+                        }
+                    }
+                }
+
+                val toggleGpsDrive: () -> Unit = remember(viewModel) {
+                    {
+                        val rec = viewModel.recorderStatus.value
+                        if (rec.running && rec.mode == RecordingMode.GPS_ONLY) {
+                            DriveSessionForegroundService.stop(this@MainActivity)
+                        } else {
+                            DriveSessionForegroundService.startGpsOnly(this@MainActivity)
+                        }
+                    }
+                }
+
+                val navItemColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = TextPrimary,
+                    selectedTextColor = TextPrimary,
+                    indicatorColor = BgCardAlt,
+                    unselectedIconColor = TextMuted,
+                    unselectedTextColor = TextMuted,
+                )
 
                 Scaffold(
+                    containerColor = BgCanvas,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
                         if (!route.startsWith("trip/")) {
-                            NavigationBar {
+                            NavigationBar(
+                                containerColor = BgCard,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.height(80.dp),
+                            ) {
+                                NavigationBarItem(
+                                    selected = route == "home",
+                                    onClick = { navigateTab("home") },
+                                    colors = navItemColors,
+                                    icon = { Icon(Icons.Default.Home, contentDescription = stringResource(R.string.nav_home)) },
+                                    label = {
+                                        Text(
+                                            stringResource(R.string.nav_home),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (route == "home") FontWeight.Bold else FontWeight.Medium,
+                                        )
+                                    },
+                                )
                                 NavigationBarItem(
                                     selected = route == "live",
-                                    onClick = { navController.navigate("live") { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.Speed, contentDescription = "Live") },
-                                    label = { Text("Live") },
+                                    onClick = { navigateTab("live") },
+                                    colors = navItemColors,
+                                    icon = { Icon(Icons.Default.Speed, contentDescription = stringResource(R.string.nav_live)) },
+                                    label = {
+                                        Text(
+                                            stringResource(R.string.nav_live),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (route == "live") FontWeight.Bold else FontWeight.Medium,
+                                        )
+                                    },
                                 )
                                 NavigationBarItem(
-                                    selected = route == "trips",
-                                    onClick = { navController.navigate("trips") { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.DirectionsCar, contentDescription = "Trips") },
-                                    label = { Text("Trips") },
-                                )
-                                NavigationBarItem(
-                                    selected = route == "mileage",
-                                    onClick = { navController.navigate("mileage") { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.LocalGasStation, contentDescription = "Mileage") },
-                                    label = { Text("Mileage") },
-                                )
-                                NavigationBarItem(
-                                    selected = route == "health",
-                                    onClick = { navController.navigate("health") { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.HealthAndSafety, contentDescription = "Health") },
-                                    label = { Text("Health") },
+                                    selected = route == "insights",
+                                    onClick = { navigateTab("insights") },
+                                    colors = navItemColors,
+                                    icon = { Icon(Icons.Default.DirectionsCar, contentDescription = stringResource(R.string.nav_insights)) },
+                                    label = {
+                                        Text(
+                                            stringResource(R.string.nav_insights),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (route == "insights") FontWeight.Bold else FontWeight.Medium,
+                                        )
+                                    },
                                 )
                                 NavigationBarItem(
                                     selected = route == "settings",
-                                    onClick = { navController.navigate("settings") { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                                    label = { Text("Settings") },
+                                    onClick = { navigateTab("settings") },
+                                    colors = navItemColors,
+                                    icon = { Icon(Icons.Default.Settings, contentDescription = stringResource(R.string.nav_settings)) },
+                                    label = {
+                                        Text(
+                                            stringResource(R.string.nav_settings),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (route == "settings") FontWeight.Bold else FontWeight.Medium,
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -151,61 +235,96 @@ class MainActivity : ComponentActivity() {
                 ) { padding ->
                     NavHost(
                         navController = navController,
-                        startDestination = "live",
+                        startDestination = "home",
                         modifier = Modifier.padding(padding),
                     ) {
-                        composable("live") {
-                            LiveDashboardScreen(
-                                telemetry = liveTelemetry,
+                        composable("home") {
+                            val home by viewModel.homeState.collectAsStateWithLifecycle()
+                            val recorder by viewModel.recorderStatus.collectAsStateWithLifecycle()
+                            HomeScreen(
+                                state = home,
                                 recorderStatus = recorder,
-                                isDemoRunning = isDemoRunning,
-                                onToggleConnect = {
-                                    if (recorder.running) {
-                                        DriveSessionForegroundService.stop(this@MainActivity)
-                                    } else {
-                                        DriveSessionForegroundService.start(this@MainActivity)
+                                onTripClick = { tid -> navController.navigate("trip/$tid") },
+                                onStartStopObd = toggleObdRecorder,
+                                onStartStopGpsDrive = toggleGpsDrive,
+                                onOpenMileageTab = {
+                                    insightsSubTab = 0
+                                    navigateTab("insights")
+                                },
+                                onOpenHealthTab = {
+                                    insightsSubTab = 1
+                                    navigateTab("insights")
+                                },
+                                onConfirmPendingFillup = viewModel::confirmPendingFillup,
+                                onDeleteFillup = viewModel::deleteFillup,
+                                onCreateSampleGpsTrip = {
+                                    viewModel.createSampleGpsTrip { tid ->
+                                        navController.navigate("trip/$tid")
                                     }
                                 },
+                            )
+                        }
+                        composable("live") {
+                            // Scoped here so 4 Hz live telemetry updates never recompose other tabs or Scaffold
+                            val liveTelemetry by viewModel.liveTelemetry.collectAsStateWithLifecycle()
+                            val liveRoutePoints by viewModel.liveRoutePoints.collectAsStateWithLifecycle()
+                            val recorder by viewModel.recorderStatus.collectAsStateWithLifecycle()
+                            val isDemoRunning by viewModel.isDemoRunning.collectAsStateWithLifecycle()
+                            LiveDashboardScreen(
+                                telemetry = liveTelemetry,
+                                liveRoutePoints = liveRoutePoints,
+                                recorderStatus = recorder,
+                                isDemoRunning = isDemoRunning,
+                                onToggleConnect = toggleObdRecorder,
+                                onToggleGpsDrive = toggleGpsDrive,
                                 onToggleDemo = viewModel::toggleDemoMode,
                             )
                         }
-                        composable("trips") {
-                            TripsScreen(
-                                trips = trips,
-                                recorderStatus = recorder,
+                        composable("insights") {
+                            val mileage by viewModel.mileageState.collectAsStateWithLifecycle()
+                            val health by viewModel.healthState.collectAsStateWithLifecycle()
+                            val config by viewModel.config.collectAsStateWithLifecycle()
+                            HealthAndMileageScreen(
                                 mileageState = mileage,
-                                onTripClick = { tid -> navController.navigate("trip/$tid") },
-                            )
-                        }
-                        composable("trip/{tripId}") { entry ->
-                            val tid = entry.arguments?.getString("tripId") ?: return@composable
-                            TripDetailScreen(
-                                tripId = tid,
-                                viewModel = viewModel,
-                                onBack = { navController.popBackStack() },
-                            )
-                        }
-                        composable("mileage") {
-                            MileageScreen(
-                                state = mileage,
+                                healthState = health,
                                 config = config,
+                                selectedSubTab = insightsSubTab,
+                                onSelectSubTab = { insightsSubTab = it },
                                 onAddFillup = viewModel::addManualFillup,
                                 onConfirmPending = viewModel::confirmPendingFillup,
                                 onDeleteFillup = viewModel::deleteFillup,
                                 onUpdateOdo = viewModel::updateOdometer,
-                            )
-                        }
-                        composable("health") {
-                            HealthScreen(
-                                state = health,
                                 onLogService = viewModel::logServiceDone,
                             )
                         }
+                        composable("trip/{tripId}") { entry ->
+                            val tid = entry.arguments?.getString("tripId") ?: return@composable
+                            val detailState by remember(tid) {
+                                viewModel.observeTripDetail(tid)
+                            }.collectAsStateWithLifecycle(initialValue = TripDetailUiState())
+                            val config by viewModel.config.collectAsStateWithLifecycle()
+                            TripDetailScreen(
+                                tripId = tid,
+                                state = detailState,
+                                mapTileMode = config.mapTileMode,
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
                         composable("settings") {
+                            val config by viewModel.config.collectAsStateWithLifecycle()
+                            val recorder by viewModel.recorderStatus.collectAsStateWithLifecycle()
+                            val cacheMb by viewModel.mapCacheSizeMb.collectAsStateWithLifecycle()
+                            LaunchedEffect(Unit) {
+                                viewModel.refreshMapCacheSize()
+                            }
                             SettingsScreen(
                                 config = config,
                                 recorderStatus = recorder,
+                                mapCacheSizeMb = cacheMb,
                                 onToggleAutoConnect = { en -> viewModel.updateConfig { it.copy(autoConnectEnabled = en) } },
+                                onToggleGpsLogging = { en -> viewModel.updateConfig { it.copy(gpsLoggingEnabled = en) } },
+                                onSelectMapTileMode = { mode -> viewModel.updateConfig { it.copy(mapTileMode = mode) } },
+                                onClearMapCache = viewModel::clearMapTileCache,
                                 onToggleUpiFillups = { en -> viewModel.updateConfig { it.copy(upiAutoFillupEnabled = en) } },
                                 onUpdatePriceAndMass = { price, mass ->
                                     viewModel.updateConfig {
@@ -216,13 +335,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                     viewModel.recomputeAll()
                                 },
-                                onStartStopManual = {
-                                    if (recorder.running) {
-                                        DriveSessionForegroundService.stop(this@MainActivity)
-                                    } else {
-                                        DriveSessionForegroundService.start(this@MainActivity)
-                                    }
-                                },
+                                onStartStopManual = toggleObdRecorder,
                                 onPairCompanion = { launchCompanionDeviceAssociation(config.adapterName) },
                                 onOpenBatterySettings = { openBatteryExemption() },
                                 onOpenUpiNotificationAccess = {
@@ -231,12 +344,31 @@ class MainActivity : ComponentActivity() {
                                 onExportZip = { viewModel.exportZip { shareZipFile(it) } },
                                 onImportJsonl = { importJsonlLauncher.launch(arrayOf("*/*")) },
                                 onImportPythonDb = { importDbLauncher.launch(arrayOf("*/*")) },
+                                onCreateSampleGpsTrip = {
+                                    viewModel.createSampleGpsTrip { tid ->
+                                        navController.navigate("trip/$tid")
+                                    }
+                                },
                                 onRecomputeAll = viewModel::recomputeAll,
                             )
                         }
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeTripDeepLink(intent)
+    }
+
+    private fun consumeTripDeepLink(intent: Intent?) {
+        val tripId = intent?.getStringExtra("open_trip_id")
+        if (!tripId.isNullOrBlank()) {
+            pendingTripDeepLink.value = tripId
+            intent.removeExtra("open_trip_id")
         }
     }
 
@@ -313,6 +445,6 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(share, "Share CarLog Brezza Backup"))
+        startActivity(Intent.createChooser(share, getString(R.string.share_backup_title)))
     }
 }

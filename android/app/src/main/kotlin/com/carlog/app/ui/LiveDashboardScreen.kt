@@ -2,65 +2,57 @@ package com.carlog.app.ui
 
 import android.app.Activity
 import android.view.WindowManager
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.carlog.analytics.LiveTelemetrySnapshot
+import com.carlog.app.R
 import com.carlog.app.service.RecorderStatus
-import com.carlog.app.ui.theme.AccentSky
-import com.carlog.app.ui.theme.BgCard
+import com.carlog.app.service.RecordingMode
+import com.carlog.app.ui.theme.AccentAqua
+import com.carlog.app.ui.theme.AccentLavender
+import com.carlog.app.ui.theme.BgCanvas
 import com.carlog.app.ui.theme.BgCardAlt
+import com.carlog.app.ui.theme.CarLogTheme
+import com.carlog.app.ui.theme.OnAccentLavender
 import com.carlog.app.ui.theme.StatusAmber
 import com.carlog.app.ui.theme.StatusGreen
 import com.carlog.app.ui.theme.StatusRed
 import com.carlog.app.ui.theme.TextMuted
 import com.carlog.app.ui.theme.TextPrimary
+import com.carlog.model.RoutePreviewPoint
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LiveDashboardScreen(
     telemetry: LiveTelemetrySnapshot,
+    liveRoutePoints: List<RoutePreviewPoint>,
     recorderStatus: RecorderStatus,
     isDemoRunning: Boolean,
     onToggleConnect: () -> Unit,
+    onToggleGpsDrive: () -> Unit,
     onToggleDemo: () -> Unit,
 ) {
     // Keep screen awake only while actively viewing live telemetry or demo stream
@@ -78,269 +70,357 @@ fun LiveDashboardScreen(
         }
     }
 
+    val isObdRunning = recorderStatus.running && recorderStatus.mode == RecordingMode.OBD_AND_GPS
+    val isGpsRunning = recorderStatus.running && recorderStatus.mode == RecordingMode.GPS_ONLY
+    val gpsOnlyMode = telemetry.isLiveGpsOnly || isGpsRunning
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
+            .background(BgCanvas)
+            .padding(horizontal = 18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Header + Connect / Demo Controls
+        // Header matching Main.dc.html
         item {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Live Cockpit", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    val modeLabel = when {
-                        telemetry.isLiveObd && recorderStatus.running -> "LIVE OBDII · ${recorderStatus.statusText}"
-                        isDemoRunning -> "SIMULATED DEMO (1.3 DDiS 5MT)"
-                        else -> "Offline · Tap Connect in car or Preview Demo"
-                    }
-                    Text(
-                        text = modeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when {
-                            telemetry.isLiveObd && recorderStatus.running -> StatusGreen
-                            isDemoRunning -> AccentSky
-                            else -> TextMuted
-                        },
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = onToggleDemo) {
-                        Text(if (isDemoRunning) "Stop Demo" else "Demo")
-                    }
-                    Button(
-                        onClick = onToggleConnect,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (recorderStatus.running) StatusRed else AccentSky,
-                        ),
-                    ) {
-                        Text(if (recorderStatus.running) "Stop" else "Connect")
-                    }
-                }
+            Spacer(Modifier.height(10.dp))
+            val modeLabel = when {
+                isObdRunning -> "LIVE OBDII · ${recorderStatus.statusText}"
+                isGpsRunning -> "${stringResource(R.string.live_gps_only_mode)} · ${recorderStatus.statusText}"
+                isDemoRunning -> stringResource(R.string.live_demo_mode)
+                else -> stringResource(R.string.live_offline_hint)
+            }
+            ScreenHeader(
+                title = stringResource(R.string.live_title),
+                subtitle = modeLabel,
+            )
+        }
+
+        // Expressive paired Pill + Squircle action buttons
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryPillButton(
+                    text = if (isObdRunning) stringResource(R.string.action_stop) else stringResource(R.string.action_connect),
+                    onClick = onToggleConnect,
+                    containerColor = if (isObdRunning) StatusRed else AccentLavender,
+                    contentColor = if (isObdRunning) BgCanvas else OnAccentLavender,
+                    modifier = Modifier.weight(1.1f),
+                )
+                SecondarySquircleButton(
+                    text = if (isGpsRunning) "Stop GPS" else stringResource(R.string.action_gps_drive),
+                    onClick = onToggleGpsDrive,
+                    containerColor = if (isGpsRunning) AccentAqua else BgCardAlt,
+                    contentColor = if (isGpsRunning) BgCanvas else TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                SecondarySquircleButton(
+                    text = stringResource(if (isDemoRunning) R.string.action_stop_demo else R.string.action_demo),
+                    onClick = onToggleDemo,
+                    containerColor = if (isDemoRunning) AccentAqua.copy(alpha = 0.25f) else BgCardAlt,
+                    contentColor = if (isDemoRunning) AccentAqua else TextPrimary,
+                    modifier = Modifier.weight(0.9f),
+                )
             }
         }
 
-        // Active Driving Status Badges
+        // Active Driving & GPS Status Pills
         item {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (telemetry.isCruiseActive) TagPill("ZDi+ CRUISE", StatusGreen)
-                if (telemetry.isInTorqueSweetSpot) TagPill("200Nm SWEET SPOT", StatusGreen)
-                if (telemetry.isDfcoCoasting) TagPill("DFCO ZERO FUEL", AccentSky)
-                if (telemetry.isColdEngine) TagPill("COLD ENGINE (<60°C)", AccentSky)
-                if (telemetry.isLugging) TagPill("LUGGING — DOWNSHIFT!", StatusRed)
-                if (telemetry.isSmokeRisk) TagPill("RICH AFR SMOKE RISK", StatusAmber)
+                if (telemetry.gpsHasFix) {
+                    val accTxt = telemetry.gpsAccuracyM?.let { fmt("±%.0fm", it) } ?: "Lock"
+                    TagPill("GPS $accTxt · ${telemetry.gpsPointsCount} pts", color = StatusGreen)
+                } else if (recorderStatus.running) {
+                    TagPill("SEARCHING GPS…", color = StatusAmber)
+                }
+                if (gpsOnlyMode) TagPill("GPS-ONLY MODE", color = AccentAqua)
+                if (telemetry.isCruiseActive) TagPill("ZDi+ CRUISE", color = StatusGreen)
+                if (telemetry.isInTorqueSweetSpot) TagPill("200Nm SWEET SPOT", color = StatusGreen)
+                if (telemetry.isDfcoCoasting) TagPill("DFCO ZERO FUEL", color = AccentAqua)
+                if (telemetry.isColdEngine) TagPill("COLD ENGINE (<60°C)", color = AccentAqua)
+                if (telemetry.isLugging) TagPill("LUGGING — DOWNSHIFT", color = StatusRed)
+                if (telemetry.isSmokeRisk) TagPill("RICH AFR SMOKE RISK", color = StatusAmber)
             }
         }
 
-        // Primary Cluster: Tachometer Arc + Digital Speed & Gear Indicator
+        // Primary 270° Circular Gauge Card matching Main.dc.html
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            ExpressiveCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Left: 1.3 DDiS Diesel Tachometer (0..5000 RPM)
-                    Box(modifier = Modifier.weight(1.15f), contentAlignment = Alignment.Center) {
-                        DieselTachometerGauge(rpm = telemetry.rpm.toFloat())
+                    if (gpsOnlyMode) {
+                        ArcGauge(
+                            value = telemetry.speedKmh.toFloat(),
+                            maxValue = 160f,
+                            displayText = fmt("%.0f", telemetry.speedKmh),
+                            unitLabel = "GPS KM/H",
+                            size = 240.dp,
+                            activeColor = AccentAqua,
+                            contentDescriptionText = "GPS Speed ${telemetry.speedKmh.roundToInt()} km/h",
+                        )
+                    } else {
+                        val rpmColor = when {
+                            telemetry.rpm >= 4000.0 -> StatusRed
+                            telemetry.rpm in 1750.0..2650.0 -> StatusGreen
+                            telemetry.rpm > 2650.0 -> StatusAmber
+                            else -> AccentAqua
+                        }
+                        ArcGauge(
+                            value = telemetry.rpm.toFloat(),
+                            maxValue = 5000f,
+                            displayText = fmt("%.0f", telemetry.rpm),
+                            unitLabel = "RPM · 1.3 DDiS",
+                            size = 246.dp,
+                            activeColor = rpmColor,
+                            contentDescriptionText = stringResource(
+                                R.string.cd_tachometer,
+                                telemetry.rpm.roundToInt().coerceIn(0, 5000),
+                            ),
+                        )
                     }
 
-                    // Right: Speed + Big 5-Speed Manual Gear Indicator
-                    Column(
-                        modifier = Modifier.weight(0.85f),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "%.0f".format(telemetry.speedKmh),
-                                fontSize = 46.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = TextPrimary,
+                        Text(
+                            text = fmt("%.0f km/h", telemetry.speedKmh),
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                        )
+                        if (gpsOnlyMode) {
+                            TagPill(
+                                text = telemetry.altitudeM?.let { fmt("Alt %.0f m", it) } ?: "GPS Track",
+                                color = AccentAqua,
+                                borderColor = AccentAqua,
                             )
-                            Text("km/h", style = MaterialTheme.typography.labelMedium, color = TextMuted)
-                        }
-
-                        // Big 5-speed Gear Pill
-                        val gearLabel = if (telemetry.estimatedGear in 1..5) telemetry.estimatedGear.toString() else "N"
-                        val gearBorder = when {
-                            telemetry.isLugging -> StatusRed
-                            telemetry.isCruiseActive -> StatusGreen
-                            telemetry.estimatedGear in 1..5 -> AccentSky
-                            else -> TextMuted
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(66.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(gearBorder.copy(alpha = 0.18f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("GEAR", style = MaterialTheme.typography.labelSmall, color = gearBorder)
-                                Text(
-                                    text = gearLabel,
-                                    fontSize = 28.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = gearBorder,
-                                )
+                        } else {
+                            val gearLabel = if (telemetry.estimatedGear in 1..5) "Gear ${telemetry.estimatedGear}" else "Gear N"
+                            val gearAccent = when {
+                                telemetry.isLugging -> StatusRed
+                                telemetry.isCruiseActive -> StatusGreen
+                                telemetry.estimatedGear in 1..5 -> StatusGreen
+                                else -> TextMuted
                             }
+                            TagPill(
+                                text = gearLabel,
+                                color = gearAccent,
+                                borderColor = gearAccent,
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Secondary Arc Gauges: VGT Turbo Boost + Common-Rail Pressure
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = BgCard),
-                    modifier = Modifier.weight(1f),
+        // Live GPS Route Breadcrumb Card (shown when GPS fixes or Demo GPS are streaming)
+        if (liveRoutePoints.size >= 2 || telemetry.gpsHasFix || gpsOnlyMode) {
+            item {
+                SectionCard(
+                    title = "Live GPS route",
+                    trailing = {
+                        Text(
+                            text = if (telemetry.gpsHasFix) {
+                                telemetry.gpsAccuracyM?.let { fmt("±%.0f m", it) } ?: "Locked"
+                            } else {
+                                "Waiting for fix"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (telemetry.gpsHasFix) StatusGreen else StatusAmber,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    },
                 ) {
-                    Column(
+                    RoutePreviewThumbnail(
+                        points = liveRoutePoints,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                            .height(126.dp),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MetricGridCell(
+                            "Altitude",
+                            telemetry.altitudeM?.let { fmt("%.0f m", it) } ?: "—",
+                            Modifier.weight(1f),
+                        )
+                        MetricGridCell(
+                            "GPS Points",
+                            "${telemetry.gpsPointsCount}",
+                            Modifier.weight(1f),
+                        )
+                        MetricGridCell(
+                            "Distance",
+                            fmt("%.2f km", telemetry.tripDistanceKm),
+                            Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Dual Circular Gauges: VGT Turbo Boost + Common-Rail Pressure (Main.dc.html)
+        if (!gpsOnlyMode) {
+            item {
+                ExpressiveCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("VGT TURBO BOOST", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        Spacer(Modifier.height(4.dp))
-                        MiniArcGauge(
+                        ArcGauge(
                             value = telemetry.boostBar.toFloat().coerceAtLeast(0f),
                             maxValue = 1.5f,
-                            displayValue = "%.2f".format(telemetry.boostBar),
-                            unit = "bar (${telemetry.boostKpa.toInt()} kPa)",
-                            color = when {
+                            displayText = fmt("%.2f", telemetry.boostBar),
+                            unitLabel = "BOOST bar",
+                            size = 148.dp,
+                            activeColor = when {
                                 telemetry.boostBar >= 1.4 -> StatusRed
                                 telemetry.boostBar >= 1.15 -> StatusAmber
-                                else -> AccentSky
+                                else -> AccentAqua
                             },
+                            contentDescriptionText = stringResource(R.string.cd_gauge, "Boost", fmt("%.2f", telemetry.boostBar), "bar"),
                         )
-                    }
-                }
-
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = BgCard),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text("COMMON-RAIL (0123)", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        Spacer(Modifier.height(4.dp))
-                        MiniArcGauge(
+                        ArcGauge(
                             value = telemetry.railPressureBar.toFloat().coerceAtLeast(0f),
                             maxValue = 1600f,
-                            displayValue = "%.0f".format(telemetry.railPressureBar),
-                            unit = "bar",
-                            color = if (telemetry.railPressureBar >= 1450.0) StatusAmber else StatusGreen,
+                            displayText = fmt("%.0f", telemetry.railPressureBar),
+                            unitLabel = "RAIL bar",
+                            size = 148.dp,
+                            activeColor = if (telemetry.railPressureBar >= 1450.0) StatusAmber else AccentAqua,
+                            contentDescriptionText = stringResource(R.string.cd_gauge, "Rail", fmt("%.0f", telemetry.railPressureBar), "bar"),
+                        )
+                    }
+                    Text(
+                        text = fmt("%.0f kPa boost · MAP %.0f kPa", telemetry.boostKpa, telemetry.mapKpa),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted,
+                    )
+                }
+            }
+
+            // Efficiency & breathing card with signature wavy progress bars (Main.dc.html)
+            item {
+                SectionCard("Efficiency & breathing") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MetricGridCell(
+                            "Instant km/L",
+                            when {
+                                telemetry.isDfcoCoasting -> "∞ DFCO"
+                                telemetry.instantKmPerL != null -> fmt("%.1f", telemetry.instantKmPerL)
+                                else -> "0.0"
+                            },
+                            Modifier.weight(1f),
+                            valueColor = if (telemetry.isDfcoCoasting) StatusGreen else TextPrimary,
+                        )
+                        MetricGridCell("Fuel L/h", fmt("%.2f", telemetry.instantFuelLph), Modifier.weight(1f))
+                        MetricGridCell(
+                            "Diesel AFR",
+                            telemetry.liveDieselAfr?.let { fmt("%.1f:1", it) } ?: "—",
+                            Modifier.weight(1f),
+                        )
+                    }
+                    WavyProgressRow(
+                        label = "Engine load",
+                        trailing = fmt("%.0f%%", telemetry.engineLoadPct),
+                        fraction = (telemetry.engineLoadPct / 100.0).toFloat(),
+                        color = if (telemetry.engineLoadPct > 85.0) StatusAmber else AccentLavender,
+                    )
+                    WavyProgressRow(
+                        label = "Accelerator pedal",
+                        trailing = fmt("%.0f%% · raw %.1f%%", telemetry.pedalNormPct, telemetry.pedalRawPct),
+                        fraction = (telemetry.pedalNormPct / 100.0).toFloat(),
+                        color = AccentLavender,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MetricGridCell("MAF g/s", fmt("%.1f", telemetry.mafGps), Modifier.weight(1f))
+                        MetricGridCell("EGR cmd", fmt("%.0f%%", telemetry.egrCmdPct), Modifier.weight(1f))
+                        MetricGridCell(
+                            "EGR actual",
+                            telemetry.actualEgrPct?.let { fmt("%.0f%%", it) } ?: "—",
+                            Modifier.weight(1f),
                         )
                     }
                 }
             }
-        }
 
-        // Live Efficiency, Load/Pedal & Diesel Breathing
-        item {
-            SectionCard("Live Efficiency & Diesel Breathing") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    KpiBlock(
-                        "Instant km/L",
-                        when {
-                            telemetry.isDfcoCoasting -> "∞ (DFCO)"
-                            telemetry.instantKmPerL != null -> "%.1f".format(telemetry.instantKmPerL)
-                            else -> "0.0"
-                        },
-                    )
-                    KpiBlock("Fuel Rate", "%.2f L/h".format(telemetry.instantFuelLph))
-                    KpiBlock(
-                        "Diesel AFR",
-                        telemetry.liveDieselAfr?.let { "%.1f:1".format(it) } ?: "—",
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                BarRow(
-                    "Engine Load (0104)",
-                    (telemetry.engineLoadPct / 100.0).toFloat(),
-                    "%.0f%%".format(telemetry.engineLoadPct),
-                    if (telemetry.engineLoadPct > 85.0) StatusAmber else AccentSky,
-                )
-                BarRow(
-                    "Accelerator Pedal (0149)",
-                    (telemetry.pedalNormPct / 100.0).toFloat(),
-                    "%.0f%% (raw %.1f%%)".format(telemetry.pedalNormPct, telemetry.pedalRawPct),
-                    StatusGreen,
-                )
-                Spacer(Modifier.height(4.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    KpiBlock("MAF Airflow", "%.2f g/s".format(telemetry.mafGps))
-                    KpiBlock("EGR Cmd", "%.0f%%".format(telemetry.egrCmdPct))
-                    KpiBlock("Actual EGR", telemetry.actualEgrPct?.let { "%.0f%%".format(it) } ?: "—")
-                }
-            }
-        }
-
-        // Thermal, Electrical & Running Trip Strip
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.weight(1f)) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("THERMAL & ALT", style = MaterialTheme.typography.labelSmall, color = AccentSky)
-                        val cColor = when {
-                            (telemetry.coolantC ?: 80.0) >= 102.0 -> StatusRed
-                            (telemetry.coolantC ?: 80.0) < 60.0 -> AccentSky
-                            else -> StatusGreen
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Coolant", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                            Text(
-                                telemetry.coolantC?.let { "%.0f °C".format(it) } ?: "—",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = cColor,
-                            )
-                        }
-                        MetricRow("Intake Air", telemetry.iatC?.let { "%.0f °C".format(it) } ?: "—")
-                        MetricRow("Baro / Alt", "%.0f kPa · %s".format(telemetry.baroKpa, telemetry.altitudeM?.let { "%.0fm".format(it) } ?: "—"))
+            // Thermal & alt card (Main.dc.html)
+            item {
+                SectionCard("Thermal & alt") {
+                    val coolantColor = when {
+                        (telemetry.coolantC ?: 80.0) >= 102.0 -> StatusRed
+                        (telemetry.coolantC ?: 80.0) < 60.0 -> AccentAqua
+                        else -> TextPrimary
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MetricGridCell(
+                            "Coolant",
+                            telemetry.coolantC?.let { fmt("%.0f °C", it) } ?: "—",
+                            Modifier.weight(1f),
+                            valueColor = coolantColor,
+                        )
+                        MetricGridCell(
+                            "Intake air",
+                            telemetry.iatC?.let { fmt("%.0f °C", it) } ?: "—",
+                            Modifier.weight(1f),
+                        )
+                        MetricGridCell(
+                            "Baro / Alt",
+                            fmt("%.0f kPa · %s", telemetry.baroKpa, telemetry.altitudeM?.let { fmt("%.0fm", it) } ?: "—"),
+                            Modifier.weight(1.3f),
+                        )
                     }
                 }
+            }
 
-                Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.weight(1f)) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("ELECTRICAL", style = MaterialTheme.typography.labelSmall, color = AccentSky)
-                        MetricRow("Battery (ATRV)", telemetry.batteryV?.let { "%.2f V".format(it) } ?: "—")
-                        MetricRow("ECU (0142)", telemetry.ecuVoltageV?.let { "%.2f V".format(it) } ?: "—")
-                        MetricRow(
+            // Electrical card (Main.dc.html)
+            item {
+                SectionCard("Electrical") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MetricGridCell(
+                            "Battery",
+                            telemetry.batteryV?.let { fmt("%.2f V", it) } ?: "—",
+                            Modifier.weight(1f),
+                        )
+                        MetricGridCell(
+                            "ECU",
+                            telemetry.ecuVoltageV?.let { fmt("%.2f V", it) } ?: "—",
+                            Modifier.weight(1f),
+                        )
+                        MetricGridCell(
                             "Bus ΔV / Pedal Δ",
-                            "${telemetry.busVoltageOffsetV?.let { "%+.2fV".format(it) } ?: "—"} · ${telemetry.pedalTrackErrPct?.let { "%.1f%%".format(it) } ?: "—"}",
+                            "${telemetry.busVoltageOffsetV?.let { fmt("%+.2fV", it) } ?: "—"} · ${telemetry.pedalTrackErrPct?.let { fmt("%.1f%%", it) } ?: "—"}",
+                            Modifier.weight(1.3f),
                         )
                     }
                 }
             }
         }
 
-        // Active Trip Running Totals
+        // Current session card (Main.dc.html)
         item {
-            SectionCard("Current Session Totals") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    KpiBlock("Trip Dist", "%.2f km".format(telemetry.tripDistanceKm))
-                    KpiBlock("Elapsed", formatDur(telemetry.tripDurationS))
-                    KpiBlock("Trip Avg", telemetry.tripAvgKmPerL?.let { "%.1f km/L".format(it) } ?: "—")
-                    KpiBlock("Fuel Used", "%.2f L".format(telemetry.tripFuelLitres))
+            SectionCard("Current session") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricGridCell("Distance", fmt("%.2f km", telemetry.tripDistanceKm), Modifier.weight(1f))
+                    MetricGridCell("Elapsed", formatClockDur(telemetry.tripDurationS), Modifier.weight(1f))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricGridCell(
+                        "Average",
+                        if (gpsOnlyMode) "GPS only" else telemetry.tripAvgKmPerL?.let { fmt("%.1f km/L", it) } ?: "—",
+                        Modifier.weight(1f),
+                    )
+                    MetricGridCell(
+                        "Fuel used",
+                        if (gpsOnlyMode) "OBD offline" else fmt("%.2f L", telemetry.tripFuelLitres),
+                        Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -349,152 +429,49 @@ fun LiveDashboardScreen(
     }
 }
 
+@Preview(showBackground = true)
 @Composable
-private fun DieselTachometerGauge(rpm: Float) {
-    val maxRpm = 5000f
-    val animRpm by animateFloatAsState(
-        targetValue = rpm.coerceIn(0f, maxRpm),
-        animationSpec = tween(durationMillis = 180),
-        label = "rpmAnim",
-    )
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1.1f),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-            val strokeW = 16.dp.toPx()
-            val arcSize = Size(size.width - strokeW, size.height - strokeW)
-            val topLeft = Offset(strokeW / 2f, strokeW / 2f)
-            val startAngle = 140f
-            val totalSweep = 260f
-
-            // Base track
-            drawArc(
-                color = BgCardAlt,
-                startAngle = startAngle,
-                sweepAngle = totalSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokeW, cap = StrokeCap.Round),
-            )
-
-            // 1.3 DDiS Torque Sweet-Spot highlight band (1750..2650 RPM)
-            val sweetStart = startAngle + (1750f / maxRpm) * totalSweep
-            val sweetSweep = ((2650f - 1750f) / maxRpm) * totalSweep
-            drawArc(
-                color = StatusGreen.copy(alpha = 0.25f),
-                startAngle = sweetStart,
-                sweepAngle = sweetSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokeW, cap = StrokeCap.Butt),
-            )
-
-            // Diesel Redline band (4000..5000 RPM)
-            val redStart = startAngle + (4000f / maxRpm) * totalSweep
-            val redSweep = ((5000f - 4000f) / maxRpm) * totalSweep
-            drawArc(
-                color = StatusRed.copy(alpha = 0.30f),
-                startAngle = redStart,
-                sweepAngle = redSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokeW, cap = StrokeCap.Round),
-            )
-
-            // Active RPM sweep
-            val activeSweep = (animRpm / maxRpm) * totalSweep
-            val activeColor = when {
-                animRpm >= 4000f -> StatusRed
-                animRpm in 1750f..2650f -> StatusGreen
-                animRpm > 2650f -> StatusAmber
-                else -> AccentSky
-            }
-            if (activeSweep > 1f) {
-                drawArc(
-                    color = activeColor,
-                    startAngle = startAngle,
-                    sweepAngle = activeSweep,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
-                )
-            }
-        }
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "%.0f".format(animRpm),
-                fontSize = 30.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = TextPrimary,
-            )
-            Text("RPM", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-            Text("1.3 DDiS", style = MaterialTheme.typography.labelSmall, color = AccentSky)
-        }
-    }
-}
-
-@Composable
-private fun MiniArcGauge(
-    value: Float,
-    maxValue: Float,
-    displayValue: String,
-    unit: String,
-    color: Color,
-) {
-    val animVal by animateFloatAsState(
-        targetValue = value.coerceIn(0f, maxValue),
-        animationSpec = tween(durationMillis = 180),
-        label = "miniGaugeAnim",
-    )
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(106.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(modifier = Modifier.size(106.dp).padding(6.dp)) {
-            val strokeW = 11.dp.toPx()
-            val arcSize = Size(size.width - strokeW, size.height - strokeW)
-            val topLeft = Offset(strokeW / 2f, strokeW / 2f)
-            val startAngle = 150f
-            val totalSweep = 240f
-
-            drawArc(
-                color = BgCardAlt,
-                startAngle = startAngle,
-                sweepAngle = totalSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokeW, cap = StrokeCap.Round),
-            )
-            val sweep = (animVal / maxValue) * totalSweep
-            if (sweep > 1f) {
-                drawArc(
-                    color = color,
-                    startAngle = startAngle,
-                    sweepAngle = sweep,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
-                )
-            }
-        }
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(displayValue, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = color)
-            Text(unit, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-        }
+private fun LiveDashboardPreview() {
+    CarLogTheme {
+        LiveDashboardScreen(
+            telemetry = LiveTelemetrySnapshot(
+                isDemoMode = true,
+                rpm = 2070.0,
+                speedKmh = 88.0,
+                engineLoadPct = 39.0,
+                pedalRawPct = 14.9,
+                pedalNormPct = 0.0,
+                estimatedGear = 5,
+                isCruiseActive = true,
+                isInTorqueSweetSpot = true,
+                boostKpa = 55.0,
+                boostBar = 0.55,
+                railPressureBar = 760.0,
+                mafGps = 31.0,
+                egrCmdPct = 28.0,
+                actualEgrPct = 24.0,
+                instantFuelLph = 4.1,
+                instantKmPerL = 21.5,
+                liveDieselAfr = 32.4,
+                coolantC = 86.0,
+                iatC = 26.0,
+                batteryV = 14.2,
+                ecuVoltageV = 14.48,
+                busVoltageOffsetV = 0.28,
+                tripDurationS = 420.0,
+                tripDistanceKm = 8.4,
+                tripFuelLitres = 0.42,
+                tripAvgKmPerL = 20.0,
+                gpsHasFix = true,
+                gpsAccuracyM = 4.5f,
+                gpsPointsCount = 82,
+            ),
+            liveRoutePoints = emptyList(),
+            recorderStatus = RecorderStatus(),
+            isDemoRunning = true,
+            onToggleConnect = {},
+            onToggleGpsDrive = {},
+            onToggleDemo = {},
+        )
     }
 }

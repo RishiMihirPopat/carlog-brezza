@@ -1,6 +1,5 @@
 package com.carlog.app.data
 
-import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -119,7 +118,14 @@ data class TripStatsEntity(
 
 @Entity(
     tableName = "health_snapshots",
-    indices = [Index(value = ["vehicleId", "metric", "t"])],
+    foreignKeys = [
+        ForeignKey(entity = VehicleEntity::class, parentColumns = ["id"], childColumns = ["vehicleId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = TripEntity::class, parentColumns = ["id"], childColumns = ["tripId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [
+        Index(value = ["vehicleId", "metric", "t"]),
+        Index(value = ["tripId"]),
+    ],
 )
 data class HealthSnapshotEntity(
     @PrimaryKey val id: String,
@@ -134,6 +140,9 @@ data class HealthSnapshotEntity(
 
 @Entity(
     tableName = "dtc_log",
+    foreignKeys = [
+        ForeignKey(entity = VehicleEntity::class, parentColumns = ["id"], childColumns = ["vehicleId"], onDelete = ForeignKey.CASCADE),
+    ],
     indices = [Index(value = ["vehicleId", "code", "kind"])],
 )
 data class DtcLogEntity(
@@ -151,6 +160,9 @@ data class DtcLogEntity(
 
 @Entity(
     tableName = "fillups",
+    foreignKeys = [
+        ForeignKey(entity = VehicleEntity::class, parentColumns = ["id"], childColumns = ["vehicleId"], onDelete = ForeignKey.CASCADE),
+    ],
     indices = [Index(value = ["vehicleId", "t"])],
 )
 data class FillupEntity(
@@ -173,6 +185,9 @@ data class FillupEntity(
 
 @Entity(
     tableName = "odometer_readings",
+    foreignKeys = [
+        ForeignKey(entity = VehicleEntity::class, parentColumns = ["id"], childColumns = ["vehicleId"], onDelete = ForeignKey.CASCADE),
+    ],
     indices = [Index(value = ["vehicleId", "t"])],
 )
 data class OdometerReadingEntity(
@@ -184,7 +199,13 @@ data class OdometerReadingEntity(
     val updatedAt: String,
 )
 
-@Entity(tableName = "maintenance")
+@Entity(
+    tableName = "maintenance",
+    foreignKeys = [
+        ForeignKey(entity = VehicleEntity::class, parentColumns = ["id"], childColumns = ["vehicleId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index(value = ["vehicleId"])],
+)
 data class MaintenanceEntity(
     @PrimaryKey val id: String,
     val vehicleId: String,

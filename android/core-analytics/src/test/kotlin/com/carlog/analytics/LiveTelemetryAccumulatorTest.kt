@@ -96,4 +96,30 @@ class LiveTelemetryAccumulatorTest {
         assertThat(sCoast.instantFuelLph).isEqualTo(0.0)
         assertThat(sCoast.instantKmPerL).isNull()
     }
+
+    @Test
+    fun excludesNeutralCoastingFromLiveCruiseDetection() {
+        val acc = LiveTelemetryAccumulator()
+        // Coasting in neutral at 60 km/h, idle RPM 870, load 22%, foot off pedal (14.9%) for 5 s
+        acc.update(
+            samples = listOf(
+                SamplePoint(0.0, "rpm", 870.0),
+                SamplePoint(0.0, "speed_kmh", 60.0),
+                SamplePoint(0.0, "engine_load_pct", 22.0),
+                SamplePoint(0.0, "pedal_pct", 14.9),
+            ),
+            nowSec = 0.0,
+        )
+        val snap = acc.update(
+            samples = listOf(
+                SamplePoint(5.0, "rpm", 870.0),
+                SamplePoint(5.0, "speed_kmh", 56.0),
+                SamplePoint(5.0, "engine_load_pct", 22.0),
+                SamplePoint(5.0, "pedal_pct", 14.9),
+            ),
+            nowSec = 5.0,
+        )
+        assertThat(snap.estimatedGear).isEqualTo(0)
+        assertThat(snap.isCruiseActive).isFalse()
+    }
 }

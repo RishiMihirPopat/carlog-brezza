@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Any
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_STRIPPED_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 EXPORT_QUERIES: dict[str, str] = {
     "trips": """
@@ -40,6 +45,32 @@ EXPORT_QUERIES: dict[str, str] = {
     """,
 }
 
+EXPORT_TRIP_FILTERED_QUERIES: dict[str, str] = {
+    "samples": """
+        SELECT trip_id, t, pid, value
+        FROM samples
+        WHERE trip_id = ?
+        ORDER BY t ASC
+    """,
+    "events": """
+        SELECT id, trip_id, t_start, t_end, type, severity, details_json, created_at
+        FROM events
+        WHERE trip_id = ?
+        ORDER BY t_start ASC
+    """,
+}
+
+
+def sanitize_csv_value(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection in string CSV cells without altering numbers."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value.startswith(_CSV_FORMULA_PREFIXES) or value.lstrip(" \t\r\n").startswith(
+        _CSV_STRIPPED_FORMULA_PREFIXES
+    ):
+        return "'" + value
+    return value
+
 
 def export_dataset(
     conn: sqlite3.Connection,
@@ -57,11 +88,12 @@ def export_dataset(
     if fmt_norm not in {"csv", "json"}:
         raise ValueError("Format must be 'csv' or 'json'")
 
-    sql = EXPORT_QUERIES[key]
-    params: tuple[Any, ...] = ()
-    if trip_id is not None and key in {"samples", "events"}:
-        sql = sql.replace("ORDER BY", "WHERE trip_id = ? ORDER BY")
-        params = (trip_id,)
+    if trip_id is not None and key in EXPORT_TRIP_FILTERED_QUERIES:
+        sql = EXPORT_TRIP_FILTERED_QUERIES[key]
+        params: tuple[Any, ...] = (trip_id,)
+    else:
+        sql = EXPORT_QUERIES[key]
+        params = ()
 
     cur = conn.execute(sql, params)
     col_names = [desc[0] for desc in cur.description]
@@ -70,16 +102,25 @@ def export_dataset(
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    if fmt_norm == "json":
-        for row in rows:
-            for jcol in ("stats_json", "details_json"):
-                if jcol in row and isinstance(row[jcol], str):
-                    row[jcol] = json.loads(row[jcol])
-        target.write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    else:
-        with target.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=col_names)
-            writer.writeheader()
-            writer.writerows(rows)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        if fmt_norm == "json":
+            for row in rows:
+                for jcol in ("stats_json", "details_json"):
+                    if jcol in row and isinstance(row[jcol], str):
+                        row[jcol] = json.loads(row[jcol])
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(rows, f, indent=2)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=col_names)
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({k: sanitize_csv_value(v) for k, v in row.items()})
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return len(rows)

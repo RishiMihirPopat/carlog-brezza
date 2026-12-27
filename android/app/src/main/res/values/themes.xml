@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CarLog" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.CarLog" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#121318</item>
+        <item name="android:statusBarColor">#121318</item>
+        <item name="android:navigationBarColor">#1E1F25</item>
+    </style>
 </resources>

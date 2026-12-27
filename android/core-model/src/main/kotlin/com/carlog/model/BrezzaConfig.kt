@@ -18,6 +18,8 @@ data class BrezzaConfig(
     val endGraceSeconds: Double = 90.0,
     val autoConnectEnabled: Boolean = true,
     val upiAutoFillupEnabled: Boolean = true,
+    val gpsLoggingEnabled: Boolean = true,
+    val mapTileMode: String = "osm_dark",
     val behaviour: BehaviourThresholds = BehaviourThresholds(),
     val fuelSettings: FuelSettings = FuelSettings(),
     val health: HealthThresholds = HealthThresholds(),

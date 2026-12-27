@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from carlog.config import HealthConfig
+from carlog.types import HealthMetricSummary
 
 # Metric metadata: (human label, unit, alert_direction)
 # alert_direction: 'high' = alert only if drifting UP, 'low' = alert only if drifting DOWN, 'both' = either
@@ -75,9 +76,14 @@ def extract_trip_health_metrics(
     if volt_col is not None:
         running_v = grid.loc[rpm > 700.0, volt_col].dropna()
         if len(running_v) >= 4:
-            metrics["charging_voltage_v"] = round(float(running_v.median()), 2)
+            # Brezza uses a smart-charging alternator (14.2-14.7 V during recovery/overrun,
+            # ~12.3-12.8 V float once charged); use p90 so float mode doesn't trigger false alerts
+            # while dead (< 13.0 V) or overcharging (> 14.7 V) alternators still alert reliably.
+            metrics["charging_voltage_v"] = round(
+                float(np.percentile(running_v.to_numpy(dtype=float), 90)), 2
+            )
         # Also detect cranking dip if present at very start of grid
-        head_v = grid[volt_col].iloc[: max(1, int(round(5.0 / dt_s)))].dropna()
+        head_v = grid[volt_col].iloc[: max(1, round(5.0 / dt_s))].dropna()
         if not head_v.empty and float(head_v.min()) < 11.2:
             metrics["crank_min_v"] = round(float(head_v.min()), 2)
 
@@ -124,7 +130,7 @@ def extract_trip_health_metrics(
         else pd.Series(True, index=grid.index)
     )
     warm_idle = is_warm & (speed < 1.0) & (rpm >= 650.0) & (rpm <= 1000.0)
-    min_idle_steps = max(8, int(round(8.0 / dt_s)))
+    min_idle_steps = max(8, round(8.0 / dt_s))
     if int(warm_idle.sum()) >= min_idle_steps:
         idle_rpm = rpm.loc[warm_idle]
         metrics["warm_idle_rpm_std"] = round(float(idle_rpm.std(ddof=0)), 2)
@@ -147,7 +153,7 @@ def extract_trip_health_metrics(
 def evaluate_health_trends(
     snapshots: list[dict[str, Any]],
     cfg: HealthConfig,
-) -> tuple[dict[str, dict[str, Any]], list[HealthAlert]]:
+) -> tuple[dict[str, HealthMetricSummary], list[HealthAlert]]:
     """Evaluate per-metric baselines and flag hard threshold or robust z-score drifts.
 
     Maths (robust z-score over up to `baseline_window` prior trips):
@@ -155,19 +161,25 @@ def evaluate_health_trends(
     - sigma_mad = max(floor_sigma, 1.4826 * median(|baseline - median|))
     - z = (latest - median) / sigma_mad
     """
+    ordered = (
+        sorted(snapshots, key=lambda r: str(r.get("t") or ""))
+        if any(r.get("t") is not None for r in snapshots)
+        else snapshots
+    )
     by_metric: dict[str, list[float]] = {}
-    for row in snapshots:
+    for row in ordered:
         by_metric.setdefault(str(row["metric"]), []).append(float(row["value"]))
 
-    summaries: dict[str, dict[str, Any]] = {}
+    summaries: dict[str, HealthMetricSummary] = {}
     alerts: list[HealthAlert] = []
+    baseline_window = max(1, int(cfg.baseline_window))
 
     for metric, values in by_metric.items():
         if not values:
             continue
         label, unit, direction = HEALTH_METRIC_META.get(metric, (metric, "", "both"))
         latest = values[-1]
-        prior = values[-(cfg.baseline_window + 1) : -1]
+        prior = values[-(baseline_window + 1) : -1]
 
         med: float | None = None
         z_val: float | None = None

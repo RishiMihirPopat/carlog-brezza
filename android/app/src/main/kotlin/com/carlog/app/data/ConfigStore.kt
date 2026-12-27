@@ -5,6 +5,7 @@ import com.carlog.model.BrezzaConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -18,8 +19,7 @@ class ConfigStore(context: Context) {
     fun current(): BrezzaConfig = _config.value
 
     fun update(transform: (BrezzaConfig) -> BrezzaConfig) {
-        val next = transform(_config.value)
-        _config.value = next
+        val next = _config.updateAndGet(transform)
         prefs.edit().putString(KEY_CONFIG, json.encodeToString(next)).apply()
     }
 
@@ -30,7 +30,7 @@ class ConfigStore(context: Context) {
     fun lastEngineStopMillis(): Long = prefs.getLong(KEY_LAST_ENGINE_STOP_MS, 0L)
 
     fun saveKnownFuelMerchant(merchant: String) {
-        val clean = merchant.trim().uppercase()
+        val clean = merchant.trim().uppercase(java.util.Locale.US)
         if (clean.length < 3) return
         val existing = knownFuelMerchants().toMutableSet()
         existing.add(clean)

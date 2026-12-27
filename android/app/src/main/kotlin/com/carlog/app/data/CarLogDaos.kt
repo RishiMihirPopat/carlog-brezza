@@ -80,6 +80,9 @@ interface CarLogDao {
     @Query("SELECT * FROM trip_stats")
     suspend fun getAllTripStats(): List<TripStatsEntity>
 
+    @Query("SELECT * FROM trip_stats")
+    fun observeAllTripStats(): Flow<List<TripStatsEntity>>
+
     // --- Health & DTCs ---
     @Query("DELETE FROM health_snapshots WHERE tripId = :tripId")
     suspend fun deleteHealthForTrip(tripId: String)

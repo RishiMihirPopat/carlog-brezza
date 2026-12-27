@@ -55,6 +55,13 @@ data class LiveTelemetrySnapshot(
     val tripDistanceKm: Double = 0.0,
     val tripFuelLitres: Double = 0.0,
     val tripAvgKmPerL: Double? = null,
+    // Live GPS fix status & GPS-only mode
+    val isLiveGpsOnly: Boolean = false,
+    val gpsHasFix: Boolean = false,
+    val gpsAccuracyM: Float? = null,
+    val gpsPointsCount: Int = 0,
+    val gpsLat: Double? = null,
+    val gpsLon: Double? = null,
 )
 
 /**
@@ -144,8 +151,13 @@ class LiveTelemetryAccumulator(
         }
         val smokeRisk = liveAfr != null && load >= 70.0 && liveAfr < 16.0
 
-        // ZDi+ Cruise Control live detection (>= 45 km/h, fueling >= 20% load, foot off pedal for >= 3 s)
-        val cruiseCandidate = latestValues.containsKey("pedal_pct") && speed >= 45.0 && load >= 20.0 && pedalNorm <= 2.0
+        // ZDi+ Cruise Control live detection (>= 45 km/h, in-gear >= 3rd, RPM >= 1100, load >= 20%, foot off pedal >= 3 s)
+        val cruiseCandidate = latestValues.containsKey("pedal_pct") &&
+            gear >= 3 &&
+            rpm >= 1100.0 &&
+            speed >= 45.0 &&
+            load >= 20.0 &&
+            pedalNorm <= 2.0
         val isCruise = if (cruiseCandidate) {
             val start = cruiseHoldStartT ?: nowSec.also { cruiseHoldStartT = it }
             (nowSec - start) >= 3.0

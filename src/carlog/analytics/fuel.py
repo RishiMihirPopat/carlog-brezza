@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from carlog.config import FuelConfig
+from carlog.types import FillupIntervalSummary, FillupMileageSummary, FuelSummary
 
 
 @dataclass(frozen=True)
@@ -25,7 +26,7 @@ def estimate_trip_fuel(
     coeffs: FuelCoefficients | None = None,
     distance_km: float = 0.0,
     dt_s: float = 0.25,
-) -> dict[str, Any]:
+) -> FuelSummary:
     """Estimate trip fuel consumption using the 3-tier diesel fallback chain.
 
     Fallback order:
@@ -241,21 +242,24 @@ def calibrate_fuel_coefficients(
     ratio = min(2.0, max(0.5, ratio))
     return FuelCoefficients(
         c_load=round(min(0.012, max(0.001, cfg.c_load_seed * ratio)), 6),
-        c_idle=round(min(2.0, max(0.2, cfg.c_idle_seed * ratio)), 4),
+        c_idle=round(min(2.0, max(0.02, cfg.c_idle_seed * ratio)), 4),
         calibrated=True,
         windows_used=len(windows),
     )
 
 
-def summarize_fillup_mileage(confirmed_fillups_asc: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_fillup_mileage(confirmed_fillups_asc: list[dict[str, Any]]) -> FillupMileageSummary:
     """Compute true tank-to-tank and cumulative km/L and cost/km from confirmed fill-ups."""
-    intervals: list[dict[str, Any]] = []
+    intervals: list[FillupIntervalSummary] = []
     full_indices = [
         i
         for i, f in enumerate(confirmed_fillups_asc)
         if f.get("full_tank") and f.get("odometer_km") is not None
     ]
 
+    tot_dist_raw = 0.0
+    tot_litres_raw = 0.0
+    tot_spend_raw = 0.0
     for k in range(len(full_indices) - 1):
         i0, i1 = full_indices[k], full_indices[k + 1]
         odo0 = float(confirmed_fillups_asc[i0]["odometer_km"])
@@ -273,6 +277,9 @@ def summarize_fillup_mileage(confirmed_fillups_asc: list[dict[str, Any]]) -> dic
             for j in range(i0 + 1, i1 + 1)
         )
         if dist > 0 and litres > 0:
+            tot_dist_raw += dist
+            tot_litres_raw += litres
+            tot_spend_raw += spend
             intervals.append(
                 {
                     "from_t": confirmed_fillups_asc[i0]["t"],
@@ -287,19 +294,18 @@ def summarize_fillup_mileage(confirmed_fillups_asc: list[dict[str, Any]]) -> dic
     overall_kml: float | None = None
     overall_cpk: float | None = None
     if intervals:
-        tot_d = sum(x["distance_km"] for x in intervals)
-        tot_l = sum(x["litres"] for x in intervals)
-        tot_cost = sum(x["cost_per_km"] * x["distance_km"] for x in intervals)
-        overall_kml = round(tot_d / tot_l, 2) if tot_l > 0 else None
-        overall_cpk = round(tot_cost / tot_d, 2) if tot_d > 0 else None
+        overall_kml = round(tot_dist_raw / tot_litres_raw, 2) if tot_litres_raw > 0 else None
+        overall_cpk = round(tot_spend_raw / tot_dist_raw, 2) if tot_dist_raw > 0 else None
     elif len(confirmed_fillups_asc) >= 2:
         # Cumulative fallback across partial fills when odometer readings exist
-        with_odo = [f for f in confirmed_fillups_asc if f.get("odometer_km") is not None]
-        if len(with_odo) >= 2:
-            f_first, f_last = with_odo[0], with_odo[-1]
-            dist = float(f_last["odometer_km"]) - float(f_first["odometer_km"])
-            idx0 = confirmed_fillups_asc.index(f_first)
-            idx1 = confirmed_fillups_asc.index(f_last)
+        odo_indices = [
+            i for i, f in enumerate(confirmed_fillups_asc) if f.get("odometer_km") is not None
+        ]
+        if len(odo_indices) >= 2:
+            idx0, idx1 = odo_indices[0], odo_indices[-1]
+            dist = float(confirmed_fillups_asc[idx1]["odometer_km"]) - float(
+                confirmed_fillups_asc[idx0]["odometer_km"]
+            )
             litres = sum(float(confirmed_fillups_asc[j]["litres"]) for j in range(idx0 + 1, idx1 + 1))
             spend = sum(
                 float(

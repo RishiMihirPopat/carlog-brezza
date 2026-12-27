@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -13,6 +14,8 @@ from carlog.obd.dtc import read_all_dtcs, read_readiness
 from carlog.obd.elm327 import ELM327, parse_isotp_payloads
 from carlog.obd.pids import MODE01_BY_PID
 from carlog.obd.transport import TransportError
+
+logger = logging.getLogger(__name__)
 
 # Candidate Suzuki / Magneti Marelli 1.3 DDiS Mode 22 PIDs to probe safely
 CANDIDATE_MODE22_PIDS: tuple[dict[str, Any], ...] = (
@@ -81,8 +84,8 @@ def probe_vehicle(elm: ELM327, benchmark_iters: int = 12) -> CapabilitiesReport:
     try:
         info.protocol = elm.raw_query("ATDP", timeout_s=2.0).strip() or info.protocol
         info.protocol_num = elm.raw_query("ATDPN", timeout_s=2.0).strip() or info.protocol_num
-    except TransportError:
-        pass
+    except TransportError as exc:
+        logger.debug("Protocol re-query after 0100 failed: %s", exc)
     readiness = read_readiness(elm)
     vin = elm.read_vin()
 
@@ -105,7 +108,8 @@ def probe_vehicle(elm: ELM327, benchmark_iters: int = 12) -> CapabilitiesReport:
             res = elm.query_mode01_pids([pid])
             if res:
                 single_ok += 1
-        except TransportError:
+        except TransportError as exc:
+            logger.debug("Single-PID benchmark stopped early: %s", exc)
             break
     dt_single = max(1e-6, time.perf_counter() - t0)
     single_qps = round(single_ok / dt_single, 2)
@@ -128,7 +132,8 @@ def probe_vehicle(elm: ELM327, benchmark_iters: int = 12) -> CapabilitiesReport:
                 dt_multi = max(1e-6, time.perf_counter() - t1)
                 # Exclude the pre-timer probe count from rate numerator
                 multi_vps = round((values_rx - len(first_multi)) / dt_multi, 2)
-        except TransportError:
+        except TransportError as exc:
+            logger.debug("Multi-PID probe unsupported or failed: %s", exc)
             multi_supported = False
 
     # Probe candidate Mode 22 PIDs targeting Engine ECU 7E0 (only on CAN protocols)
@@ -143,7 +148,8 @@ def probe_vehicle(elm: ELM327, benchmark_iters: int = 12) -> CapabilitiesReport:
                 hi, lo = (pid_num >> 8) & 0xFF, pid_num & 0xFF
                 try:
                     resp = elm.raw_query(code, timeout_s=1.5)
-                except TransportError:
+                except TransportError as exc:
+                    logger.debug("Mode 22 candidate %s failed: %s", code, exc)
                     continue
                 for payload in parse_isotp_payloads(resp):
                     if (
@@ -154,13 +160,13 @@ def probe_vehicle(elm: ELM327, benchmark_iters: int = 12) -> CapabilitiesReport:
                     ):
                         responding_custom.append(dict(cand))
                         break
-        except TransportError:
-            pass
+        except TransportError as exc:
+            logger.debug("Mode 22 header setup failed: %s", exc)
         finally:
             try:
                 elm.raw_query("ATSH7DF", timeout_s=1.5)
-            except TransportError:
-                pass
+            except TransportError as exc:
+                logger.debug("Restoring functional CAN header 7DF failed: %s", exc)
 
     dtcs = [
         {"code": d.code, "kind": d.kind, "description": d.description}

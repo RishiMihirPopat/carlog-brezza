@@ -160,10 +160,17 @@ object DdisHealthAndDriftAnalyzer {
             // Overboost check (> 140 kPa gauge for >= 1.0 s)
             val overboostMask = BooleanArray(n) { boostArr[it] > 140.0 }
             for ((t0, t1) in SeriesMath.contiguousRuns(overboostMask, grid.t, 1.0, dtS)) {
+                var localPeakBoost = Double.NEGATIVE_INFINITY
+                for (i in 0 until n) {
+                    if (grid.t[i] >= t0 && grid.t[i] < t1 && boostArr[i] > localPeakBoost) {
+                        localPeakBoost = boostArr[i]
+                    }
+                }
+                val eventPeak = round1(if (localPeakBoost.isFinite()) localPeakBoost else maxBoost)
                 events.add(
                     DrivingEventRecord(
-                        "turbo_overboost", round2(t0), round2(t1), round1(maxBoost),
-                        mapOf("peak_boost_kpa" to "$maxBoost kPa"),
+                        "turbo_overboost", round2(t0), round2(t1), eventPeak,
+                        mapOf("peak_boost_kpa" to "$eventPeak kPa"),
                     )
                 )
             }
@@ -260,13 +267,14 @@ object DdisHealthAndDriftAnalyzer {
 
         val trends = mutableListOf<HealthMetricTrend>()
         val alerts = mutableListOf<HealthAlert>()
+        val baselineWindow = maxOf(1, cfg.baselineWindow)
 
         for ((metric, values) in byMetric) {
             if (values.isEmpty()) continue
             val meta = METRIC_META[metric] ?: MetricMeta(metric, "", "both")
             val latest = values.last()
             val prior = if (values.size > 1) {
-                val from = maxOf(0, values.size - 1 - cfg.baselineWindow)
+                val from = maxOf(0, values.size - 1 - baselineWindow)
                 values.subList(from, values.size - 1)
             } else {
                 emptyList()

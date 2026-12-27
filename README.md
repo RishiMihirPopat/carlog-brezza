@@ -71,3 +71,7 @@ A Python OBD-II logger and driving, mileage, and health analytics app tailored f
 ```powershell
 .venv\Scripts\python -m pytest -q
 ```
+
+## Coding Practices & Architecture
+
+See [docs/CODING_PRACTICES.md](docs/CODING_PRACTICES.md) for Python and Android/Kotlin coding standards, module boundaries, OBD-II protocol guidelines, testing strategy, and the prioritized hardening roadmap.

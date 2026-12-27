@@ -151,5 +151,6 @@ data class FullTripStats(
     val engineHealth: DdisEngineSnapshot,
     val virtualDyno: VirtualDynoSummary,
     val distanceCorrectionFactor: Double = 1.0,
-    val algoVersion: Int = 2,
+    val routePreview: TripRoutePreview? = null,
+    val algoVersion: Int = 3,
 )

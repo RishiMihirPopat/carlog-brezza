@@ -9,6 +9,7 @@ import pandas as pd
 
 from carlog.analytics.series import contiguous_runs
 from carlog.config import BehaviourConfig
+from carlog.types import BehaviourSummary
 
 ECO_PENALTY_WEIGHTS: dict[str, float] = {
     "harsh_brake_per_100km": 2.5,
@@ -55,10 +56,10 @@ def detect_harsh_events(
         return []
 
     if "accel_long_ms2" in grid.columns and grid["accel_long_ms2"].notna().any():
-        accel = grid["accel_long_ms2"].rolling(window=max(1, int(round(0.5 / dt_s))), min_periods=1).mean()
+        accel = grid["accel_long_ms2"].rolling(window=max(1, round(0.5 / dt_s)), min_periods=1).mean()
         source = "accelerometer"
     elif "speed_kmh" in grid.columns:
-        win = max(1, int(round(1.0 / dt_s)))
+        win = max(1, round(1.0 / dt_s))
         v_ms = (grid["speed_kmh"].interpolate(limit=8).rolling(window=win, min_periods=1).mean()) / 3.6
         accel = v_ms.diff() / dt_s
         source = "obd_speed"
@@ -96,7 +97,7 @@ def analyze_behaviour(
     duration_s: float,
     idle_s: float,
     dt_s: float = 0.25,
-) -> tuple[list[DrivingEvent], dict[str, Any]]:
+) -> tuple[list[DrivingEvent], BehaviourSummary]:
     """Run all diesel driving-behaviour detectors and compute the transparent Eco Score."""
     if grid.empty:
         return [], {
@@ -243,7 +244,7 @@ def analyze_behaviour(
         hot_turbo=hot_turbo,
     )
 
-    summary = {
+    summary: BehaviourSummary = {
         "event_counts": counts,
         "lugging_s": round(lugging_s, 1),
         "over_rev_s": round(over_rev_s, 1),

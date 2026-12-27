@@ -20,28 +20,49 @@ FAST_METRICS = {
 }
 
 
+MAX_GRID_STEPS = 288_000  # 20 hours at 4 Hz (0.25 s)
+
+
 def samples_to_grid(
     samples: Sequence[tuple[float, str, float]],
     freq_s: float = 0.25,
+    max_steps: int = MAX_GRID_STEPS,
 ) -> pd.DataFrame:
     """Pivot raw (t, pid, value) rows onto a uniform 250 ms time grid (indexed by float seconds).
 
     Fast sensors interpolate across short gaps (<= 4 s); slow/medium sensors forward-fill.
     """
-    if not samples:
+    if not samples or freq_s <= 0.0:
         return pd.DataFrame()
 
     df = pd.DataFrame(samples, columns=["t", "pid", "value"])
+    df["t"] = pd.to_numeric(df["t"], errors="coerce")
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    df = df[np.isfinite(df["t"]) & np.isfinite(df["value"])]
+    if df.empty:
+        return pd.DataFrame()
+
     df = df.sort_values("t")
     t_min = float(df["t"].iloc[0])
     t_max = float(df["t"].iloc[-1])
 
+    # Guard against clock jumps / outlier timestamps allocating massive dense grids
+    max_span_s = max(0.0, (max_steps - 1) * freq_s)
+    if (t_max - t_min) > max_span_s:
+        t_med = float(df["t"].median())
+        half_span = max_span_s / 2.0
+        df = df[(df["t"] >= t_med - half_span) & (df["t"] <= t_med + half_span)]
+        if df.empty:
+            return pd.DataFrame()
+        t_min = float(df["t"].iloc[0])
+        t_max = float(df["t"].iloc[-1])
+
     if t_max - t_min < freq_s:
-        pivoted = df.pivot_table(index="t", columns="pid", values="value", aggfunc="mean")
-        pivoted.index.name = "t"
+        pivoted = df.pivot_table(index=np.zeros(len(df), dtype=int), columns="pid", values="value", aggfunc="mean")
+        pivoted.index = pd.Index([t_min], name="t")
         return pivoted
 
-    n_steps = int(np.floor((t_max - t_min) / freq_s)) + 1
+    n_steps = min(max_steps, int(np.floor((t_max - t_min) / freq_s)) + 1)
     grid_t = t_min + np.arange(n_steps, dtype=float) * freq_s
 
     # Bin timestamps onto nearest 250 ms grid point
@@ -54,7 +75,7 @@ def samples_to_grid(
     pivoted = pivoted.reindex(range(n_steps))
     pivoted.index = pd.Index(grid_t, name="t")
 
-    max_fast_gap = max(1, int(round(4.0 / freq_s)))
+    max_fast_gap = max(1, round(4.0 / freq_s))
     for col in pivoted.columns:
         if col in FAST_METRICS:
             pivoted[col] = pivoted[col].interpolate(method="linear", limit=max_fast_gap)

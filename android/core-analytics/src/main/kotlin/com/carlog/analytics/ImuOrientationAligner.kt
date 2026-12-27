@@ -111,12 +111,34 @@ object ImuOrientationAligner {
         val aLong = DoubleArray(n)
         val aLat = DoubleArray(n)
         for (i in 0 until n) {
-            aLong[i] = hx[i] * fx + hy[i] * fy + hz[i] * fz
-            // Lateral unit vector = g_hat x f_hat
-            val lx = uy[i] * fz - uz[i] * fy
-            val ly = uz[i] * fx - ux[i] * fz
-            val lz = ux[i] * fy - uy[i] * fx
-            aLat[i] = hx[i] * lx + hy[i] * ly + hz[i] * lz
+            // Re-project global forward vector perpendicular to per-sample gravity g_hat[i]
+            val fgDot = fx * ux[i] + fy * uy[i] + fz * uz[i]
+            var pfx = fx - fgDot * ux[i]
+            var pfy = fy - fgDot * uy[i]
+            var pfz = fz - fgDot * uz[i]
+            val pfNorm = sqrt(pfx * pfx + pfy * pfy + pfz * pfz)
+            if (pfNorm < 1e-4) {
+                aLong[i] = 0.0
+                aLat[i] = 0.0
+                continue
+            }
+            pfx /= pfNorm
+            pfy /= pfNorm
+            pfz /= pfNorm
+            aLong[i] = hx[i] * pfx + hy[i] * pfy + hz[i] * pfz
+            // Lateral unit vector = normalize(g_hat[i] x pf_hat)
+            var lx = uy[i] * pfz - uz[i] * pfy
+            var ly = uz[i] * pfx - ux[i] * pfz
+            var lz = ux[i] * pfy - uy[i] * pfx
+            val lNorm = sqrt(lx * lx + ly * ly + lz * lz)
+            if (lNorm > 1e-6) {
+                lx /= lNorm
+                ly /= lNorm
+                lz /= lNorm
+                aLat[i] = hx[i] * lx + hy[i] * ly + hz[i] * lz
+            } else {
+                aLat[i] = 0.0
+            }
         }
         return aLong to aLat
     }

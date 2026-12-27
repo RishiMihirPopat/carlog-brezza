@@ -153,10 +153,22 @@ object BehaviourAndVirtualDynoAnalyzer {
                 val cooldownS = (tEndRun - hotRuns.last().second).coerceAtLeast(0.0)
                 if (cooldownS < 15.0) {
                     hotTurbo = true
+                    var peakTailLoad = 0.0
+                    for (i in 0 until n) {
+                        if (grid.t[i] in tailStart..tEndRun && load[i] > peakTailLoad) {
+                            peakTailLoad = load[i]
+                        }
+                    }
                     events.add(
                         DrivingEventRecord(
-                            "hot_turbo_shutdown", round2(hotRuns.last().first), round2(tEndRun),
-                            round1(cooldownS), mapOf("cooldown_s" to "${round1(cooldownS)}s"),
+                            "hot_turbo_shutdown",
+                            round2(hotRuns.last().first),
+                            round2(tEndRun),
+                            round1(peakTailLoad),
+                            mapOf(
+                                "peak_load_pct" to "${round1(peakTailLoad)}%",
+                                "cooldown_s" to "${round1(cooldownS)}s",
+                            ),
                         )
                     )
                 }

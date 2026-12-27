@@ -63,12 +63,25 @@ object DieselFuelAndAirAnalyzer {
 
         val dtS = grid.dtS
         val dtH = dtS / 3600.0
-        val rpm = grid.colOrZeros("rpm")
+        val rpmCol = grid.col("rpm")
+        val directRate = grid.col("fuel_rate_lph")
+        if (rpmCol == null && directRate == null) {
+            return FuelAnalysisOutput(
+                summary = DieselFuelAirSummary(
+                    fuelLitres = 0.0, idleFuelLitres = 0.0, acOnIdleS = 0.0, acOffIdleS = 0.0,
+                    acExtraFuelLitres = 0.0, fuelMethod = "gps_only_no_obd", kmPerL = null, costInr = 0.0,
+                    costPerKmInr = null, loadRpmHours = 0.0, runningHours = 0.0,
+                    cLoad = active.cLoad, cIdle = active.cIdle, minLoadedAfr = null, smokeRiskSeconds = 0.0,
+                ),
+                rateLphAtStep = DoubleArray(n),
+                events = emptyList(),
+            )
+        }
+        val rpm = rpmCol ?: DoubleArray(n)
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
         val load = grid.colOrZeros("engine_load_pct")
         val coolant = grid.col("coolant_c")
         val maf = grid.col("maf_gps")
-        val directRate = grid.col("fuel_rate_lph")
 
         val rateLph = DoubleArray(n)
         var loadRpmHours = 0.0
@@ -88,9 +101,9 @@ object DieselFuelAndAirAnalyzer {
         }
 
         for (i in 0 until n) {
-            val r = rpm[i].coerceAtLeast(0.0)
-            val v = speed[i].coerceAtLeast(0.0)
-            val l = load[i].coerceIn(0.0, 100.0)
+            val r = rpm[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+            val v = speed[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+            val l = load[i].let { if (it.isFinite()) it.coerceIn(0.0, 100.0) else 0.0 }
             val dfco = v > 15.0 && r > 1000.0 && l < 2.0
             val activeFuel = r > 300.0 && !dfco
 
@@ -136,9 +149,11 @@ object DieselFuelAndAirAnalyzer {
         var smokeRiskS = 0.0
         if (maf != null) {
             val smokeMask = BooleanArray(n)
+            val afrAtStep = DoubleArray(n) { Double.NaN }
             for (i in 0 until n) {
                 if (load[i] >= 70.0 && rateLph[i] >= 1.5 && maf[i] > 1.0) {
                     val afr = (maf[i] * 3600.0) / (rateLph[i] * settings.dieselDensityGpL)
+                    afrAtStep[i] = afr
                     if (minLoadedAfr == null || afr < minLoadedAfr!!) minLoadedAfr = afr
                     if (afr < 16.0) {
                         smokeMask[i] = true
@@ -147,14 +162,23 @@ object DieselFuelAndAirAnalyzer {
                 }
             }
             for ((t0, t1) in SeriesMath.contiguousRuns(smokeMask, grid.t, minDurationS = 1.5, dtS = dtS)) {
+                var localMinAfr: Double? = null
+                for (i in 0 until n) {
+                    if (grid.t[i] >= t0 && grid.t[i] < t1 && afrAtStep[i].isFinite()) {
+                        if (localMinAfr == null || afrAtStep[i] < localMinAfr) {
+                            localMinAfr = afrAtStep[i]
+                        }
+                    }
+                }
+                val eventMinAfr = round1(localMinAfr ?: minLoadedAfr ?: 15.0)
                 events.add(
                     DrivingEventRecord(
                         type = "rich_smoke_limit",
                         tStart = round2(t0),
                         tEnd = round2(t1),
-                        severity = round1(minLoadedAfr ?: 15.0),
+                        severity = eventMinAfr,
                         details = mapOf(
-                            "min_afr" to "${round1(minLoadedAfr ?: 15.0)}:1",
+                            "min_afr" to "$eventMinAfr:1",
                             "duration_s" to "${round1(t1 - t0)}s",
                         ),
                     )
@@ -187,6 +211,80 @@ object DieselFuelAndAirAnalyzer {
             rateLphAtStep = rateLph,
             events = events,
         )
+    }
+
+    data class TripCalibrationInput(
+        val startedAtIso: String,
+        val distanceKm: Double,
+        val loadRpmHours: Double,
+        val runningHours: Double,
+    )
+
+    /**
+     * Build calibration windows across confirmed fill-ups with odometer-coverage gating matching
+     * Python `build_calibration_windows`:
+     * - Reject windows where logged distance covers < 50% of true odometer delta.
+     * - Scale `(loadRpmHours, runningHours)` by `trueKm / loggedKm` when coverage is in `[50%, 98%)`.
+     */
+    fun buildCalibrationWindows(
+        tripsAsc: List<TripCalibrationInput>,
+        confirmedFillupsAsc: List<FillupRecord>,
+        tankLitres: Double = 48.0,
+    ): List<CalibrationWindow> {
+        if (confirmedFillupsAsc.size < 2) return emptyList()
+        val windows = mutableListOf<CalibrationWindow>()
+
+        var anchor = 0
+        while (anchor < confirmedFillupsAsc.size - 1) {
+            val tStart = confirmedFillupsAsc[anchor].timestampIso
+            val anchorFull = confirmedFillupsAsc[anchor].fullTank
+            var accumL = 0.0
+            var closed: Int? = null
+            for (j in (anchor + 1) until confirmedFillupsAsc.size) {
+                accumL += confirmedFillupsAsc[j].litres
+                if ((anchorFull && confirmedFillupsAsc[j].fullTank) || accumL >= 2.5 * tankLitres) {
+                    closed = j
+                    break
+                }
+            }
+            if (closed == null) break
+
+            val tEnd = confirmedFillupsAsc[closed].timestampIso
+            val odo0 = confirmedFillupsAsc[anchor].odometerKm
+            val odo1 = confirmedFillupsAsc[closed].odometerKm
+
+            var xLoad = 0.0
+            var xIdle = 0.0
+            var loggedKm = 0.0
+            for (tr in tripsAsc) {
+                if (tr.startedAtIso > tStart && tr.startedAtIso <= tEnd) {
+                    loggedKm += tr.distanceKm
+                    xLoad += tr.loadRpmHours
+                    xIdle += tr.runningHours
+                }
+            }
+
+            var usable = xLoad > 0.0 && xIdle > 0.0
+            if (usable && odo0 != null && odo1 != null) {
+                val trueKm = odo1 - odo0
+                if (trueKm > 5.0) {
+                    val coverage = loggedKm / trueKm
+                    if (coverage < 0.50) {
+                        usable = false
+                    } else if (coverage < 0.98 && loggedKm > 1.0) {
+                        val scale = trueKm / loggedKm
+                        xLoad *= scale
+                        xIdle *= scale
+                    }
+                }
+            }
+
+            if (usable && accumL > 1.0) {
+                windows.add(CalibrationWindow(accumL, xLoad, xIdle))
+            }
+            anchor = closed
+        }
+        return windows
     }
 
     /**
@@ -279,11 +377,11 @@ object DieselFuelAndAirAnalyzer {
                 return round2(totDist / totLitres) to round2(totCost / totDist)
             }
         }
-        val withOdo = confirmedAsc.filter { it.odometerKm != null }
-        if (withOdo.size >= 2) {
-            val i0 = confirmedAsc.indexOf(withOdo.first())
-            val i1 = confirmedAsc.indexOf(withOdo.last())
-            val dist = withOdo.last().odometerKm!! - withOdo.first().odometerKm!!
+        val odoIdx = confirmedAsc.indices.filter { confirmedAsc[it].odometerKm != null }
+        if (odoIdx.size >= 2) {
+            val i0 = odoIdx.first()
+            val i1 = odoIdx.last()
+            val dist = confirmedAsc[i1].odometerKm!! - confirmedAsc[i0].odometerKm!!
             val litres = ((i0 + 1)..i1).sumOf { confirmedAsc[it].litres }
             val cost = ((i0 + 1)..i1).sumOf { confirmedAsc[it].amountInr }
             if (dist > 50.0 && litres > 0) {

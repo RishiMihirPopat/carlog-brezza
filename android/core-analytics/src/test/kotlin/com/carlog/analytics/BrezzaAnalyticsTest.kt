@@ -238,24 +238,61 @@ class BrezzaAnalyticsTest {
     }
 
     @Test
-    fun replaysPythonCityFixtureWithMatchingResults() {
-        val cityFile = File("../tests/fixtures/city_drive.jsonl")
-        if (!cityFile.isFile) return
-        val replay = JsonlReplayTransport(cityFile.readLines())
-        val pts = mutableListOf<SamplePoint>()
-        for (rec in replay.allRecords) {
-            val cmd = rec.cmd.trim().uppercase()
-            if (cmd == "ATRV") {
-                BrezzaPidRegistry.parseAtrvVoltage(rec.resp)?.let { pts.add(SamplePoint(rec.t, "battery_v", it)) }
-            } else if (cmd.startsWith("01") && cmd !in setOf("0100", "0120", "0140", "0101")) {
-                for (p in ObdFrameParser.parsePayloads(rec.resp)) {
-                    for ((k, v) in ObdFrameParser.decodeMode01Payload(p)) pts.add(SamplePoint(rec.t, k, v))
+    fun replaysPythonCityAndHighwayFixturesWithGoldenCrossPlatformParity() {
+        // Use Python's default fuel seed constants so both stacks are compared apples-to-apples
+        val pythonFuelCoeffs = CalibratedFuelCoeffs(cLoad = 0.0044, cIdle = 0.60, calibrated = false, windowsUsed = 0)
+
+        fun decodeFixtureSamples(fixtureName: String): List<SamplePoint> {
+            val file = listOf(
+                File("../../tests/fixtures/$fixtureName"),
+                File("../tests/fixtures/$fixtureName"),
+                File("tests/fixtures/$fixtureName"),
+            ).firstOrNull { it.isFile }
+            assertThat(file).isNotNull()
+            val replay = JsonlReplayTransport(file!!.readLines())
+            val pts = mutableListOf<SamplePoint>()
+            var started = false
+            for (rec in replay.allRecords) {
+                val cmd = rec.cmd.trim().uppercase(java.util.Locale.US)
+                if (cmd == "ATRV") {
+                    BrezzaPidRegistry.parseAtrvVoltage(rec.resp)?.let {
+                        if (started) pts.add(SamplePoint(rec.t, "battery_v", it))
+                    }
+                } else if (cmd.startsWith("01") && cmd !in setOf("0100", "0120", "0140", "0101")) {
+                    for (p in ObdFrameParser.parsePayloads(rec.resp)) {
+                        val decoded = ObdFrameParser.decodeMode01Payload(p)
+                        if (!started && (decoded["rpm"] ?: 0.0) > 0.0) started = true
+                        if (started) {
+                            for ((k, v) in decoded) pts.add(SamplePoint(rec.t, k, v))
+                        }
+                    }
                 }
             }
+            return pts
         }
-        val res = BrezzaTripAnalyticsPipeline.analyzeTrip(pts)
-        assertThat(res.stats.trip.distanceKm).isGreaterThan(0.5)
-        assertThat(res.events.map { it.type }).contains("harsh_brake")
+
+        // Golden Python city_drive.jsonl: dist=1.137 km, dur=109.5 s, fuel=0.139 L, eco=46.5, city, harsh_brake
+        val cityRes = BrezzaTripAnalyticsPipeline.analyzeTrip(
+            samples = decodeFixtureSamples("city_drive.jsonl"),
+            fuelCoeffs = pythonFuelCoeffs,
+        )
+        assertThat(cityRes.stats.trip.distanceKm).isWithin(0.05).of(1.137)
+        assertThat(cityRes.stats.trip.durationS).isWithin(2.0).of(109.5)
+        assertThat(cityRes.stats.trip.driveType).isEqualTo("city")
+        assertThat(cityRes.stats.fuel.fuelLitres).isWithin(0.015).of(0.139)
+        assertThat(cityRes.stats.behaviour.ecoScore).isWithin(3.0).of(46.5)
+        assertThat(cityRes.events.map { it.type }).contains("harsh_brake")
+
+        // Golden Python highway_drive.jsonl: dist=2.972 km, dur=157.0 s, fuel=0.183 L, eco=74.1, highway
+        val hwyRes = BrezzaTripAnalyticsPipeline.analyzeTrip(
+            samples = decodeFixtureSamples("highway_drive.jsonl"),
+            fuelCoeffs = pythonFuelCoeffs,
+        )
+        assertThat(hwyRes.stats.trip.distanceKm).isWithin(0.08).of(2.972)
+        assertThat(hwyRes.stats.trip.durationS).isWithin(2.0).of(157.0)
+        assertThat(hwyRes.stats.trip.driveType).isEqualTo("highway")
+        assertThat(hwyRes.stats.fuel.fuelLitres).isWithin(0.02).of(0.183)
+        assertThat(hwyRes.stats.behaviour.ecoScore).isWithin(3.0).of(74.1)
     }
 
     @Test
@@ -282,5 +319,163 @@ class BrezzaAnalyticsTest {
         assertThat(alerts.map { it.metric }).doesNotContain("charging_voltage_v")
         assertThat(res.stats.drivetrain.cruiseActiveS).isEqualTo(0.0)
         assertThat(res.stats.drivetrain.cruiseDistanceKm).isEqualTo(0.0)
+    }
+
+    @Test
+    fun gpsOnlyFallbackWithoutObdSpeedProducesFiniteTripAndFuelStats() {
+        // OBD samples omit speed_kmh; GPS samples start late and end early (leaving edges that used to be NaN)
+        val obd = (0..40).map { i -> SamplePoint(1000.0 + i * 0.25, "rpm", 1600.0) }
+        val gps = listOf(
+            com.carlog.model.GpsSample(tSec = 1002.0, lat = 17.4000, lon = 78.4000, altitudeM = 540.0, speedMps = 10.0, accuracyM = 5f),
+            com.carlog.model.GpsSample(tSec = 1005.0, lat = 17.4003, lon = 78.4000, altitudeM = 541.0, speedMps = 10.0, accuracyM = 5f),
+            com.carlog.model.GpsSample(tSec = 1008.0, lat = 17.4006, lon = 78.4000, altitudeM = 542.0, speedMps = 10.0, accuracyM = 5f),
+        )
+
+        val grid = SeriesMath.resampleToGrid(obd, gpsSamples = gps)
+        val gpsSpeed = grid.col("gps_speed_kmh")!!
+        assertThat(gpsSpeed.all { it.isFinite() }).isTrue()
+
+        val res = BrezzaTripAnalyticsPipeline.analyzeTrip(obd, gpsSamples = gps)
+        assertThat(res.stats.trip.distanceKm.isFinite()).isTrue()
+        assertThat(res.stats.trip.distanceKm).isGreaterThan(0.0)
+        assertThat(res.stats.fuel.fuelLitres.isFinite()).isTrue()
+    }
+
+    @Test
+    fun resamplerCapsClockJumpOutliersAndClampsAntipodalHaversine() {
+        val samples = mutableListOf(
+            SamplePoint(0.0, "speed_kmh", 20.0), // corrupt 1970 clock-jump outlier
+            SamplePoint(1_700_000_000.0, "speed_kmh", Double.NaN),
+        )
+        for (i in 0..40) {
+            samples.add(SamplePoint(1_700_000_000.0 + i * 0.25, "speed_kmh", 40.0))
+        }
+        val grid = SeriesMath.resampleToGrid(samples, dtS = 0.25, maxSteps = 500)
+        assertThat(grid.size).isAtMost(500)
+        assertThat(grid.size).isGreaterThan(0)
+
+        val antipodalKm = SeriesMath.haversineKm(0.0, 0.0, 0.0, 180.0)
+        assertThat(antipodalKm.isFinite()).isTrue()
+        assertThat(antipodalKm).isGreaterThan(20_000.0)
+    }
+
+    @Test
+    fun reportsPerEventLocalMinAfrLocalPeakBoostAndHotTurboPeakLoadSeverity() {
+        val samples = mutableListOf<SamplePoint>()
+        // 30 s drive with two distinct smoke/overboost episodes of different magnitudes + hot shutdown
+        for (step in 0 until 120) {
+            val t = step * 0.25
+            val rpm = 2600.0
+            val speed = 62.0
+            val baro = 97.0
+            val load = when {
+                t in 2.0..5.0 -> 88.0
+                t in 12.0..15.0 -> 88.0
+                t in 22.0..28.5 -> 92.0 // sustained peak load in final seconds -> hot turbo shutdown
+                else -> 35.0
+            }
+            val mapKpa = when {
+                t in 2.0..5.0 -> baro + 150.0 // overboost event 1: +150 kPa
+                t in 12.0..15.0 -> baro + 175.0 // overboost event 2: +175 kPa
+                else -> baro + 60.0
+            }
+            val mafGps = when {
+                t in 2.0..5.0 -> 19.0 // milder rich AFR (~14.x:1)
+                t in 12.0..15.0 -> 13.0 // much richer AFR (~9.x:1)
+                else -> 45.0
+            }
+            samples.add(SamplePoint(t, "rpm", rpm))
+            samples.add(SamplePoint(t, "speed_kmh", speed))
+            samples.add(SamplePoint(t, "engine_load_pct", load))
+            samples.add(SamplePoint(t, "map_kpa", mapKpa))
+            samples.add(SamplePoint(t, "baro_kpa", baro))
+            samples.add(SamplePoint(t, "maf_gps", mafGps))
+        }
+        val res = BrezzaTripAnalyticsPipeline.analyzeTrip(samples)
+
+        val overboosts = res.events.filter { it.type == "turbo_overboost" }
+        assertThat(overboosts).hasSize(2)
+        assertThat(overboosts[0].severity).isWithin(2.0).of(150.0)
+        assertThat(overboosts[1].severity).isWithin(2.0).of(175.0)
+
+        val smokes = res.events.filter { it.type == "rich_smoke_limit" }
+        assertThat(smokes).hasSize(2)
+        assertThat(smokes[0].severity).isGreaterThan(smokes[1].severity + 2.0)
+
+        val hot = res.events.first { it.type == "hot_turbo_shutdown" }
+        assertThat(hot.severity).isWithin(1.0).of(92.0)
+        assertThat(hot.details).containsKey("peak_load_pct")
+        assertThat(hot.details).containsKey("cooldown_s")
+    }
+
+    @Test
+    fun calibrationWindowsEnforceOdometerCoverageGuardAndPartialFillIndexSafety() {
+        val fillups = listOf(
+            com.carlog.model.FillupRecord("f0", "v1", "2026-12-01T08:00:00Z", 60000.0, "entered", 40.0, 4160.0, 104.0, true, "confirmed", "manual"),
+            // Window 1: true delta 500 km, only 100 km logged (20% coverage < 50%) -> must be rejected!
+            com.carlog.model.FillupRecord("f1", "v1", "2026-12-05T08:00:00Z", 60500.0, "entered", 28.0, 2912.0, 104.0, true, "confirmed", "manual"),
+            // Window 2: true delta 500 km, 400 km logged (80% coverage in [50%, 98%)) -> must be scaled by 1.25x!
+            com.carlog.model.FillupRecord("f2", "v1", "2026-12-10T08:00:00Z", 61000.0, "entered", 26.0, 2704.0, 104.0, true, "confirmed", "manual"),
+        )
+        val trips = listOf(
+            DieselFuelAndAirAnalyzer.TripCalibrationInput("2026-12-03T10:00:00Z", 100.0, 1000.0, 2.0),
+            DieselFuelAndAirAnalyzer.TripCalibrationInput("2026-12-07T10:00:00Z", 400.0, 4000.0, 8.0),
+        )
+        val windows = DieselFuelAndAirAnalyzer.buildCalibrationWindows(trips, fillups, tankLitres = 48.0)
+        assertThat(windows).hasSize(1)
+        assertThat(windows[0].litres).isWithin(0.01).of(26.0)
+        assertThat(windows[0].loadRpmHours).isWithin(0.1).of(5000.0) // 4000 * (500/400)
+        assertThat(windows[0].runningHours).isWithin(0.01).of(10.0) // 8 * (500/400)
+
+        // Identical duplicate partial fillups with odometer readings should still index cleanly without error
+        val dupPartials = listOf(
+            com.carlog.model.FillupRecord("p1", "v1", "2026-12-01T08:00:00Z", 60000.0, "entered", 15.0, 1560.0, 104.0, false, "confirmed", "manual"),
+            com.carlog.model.FillupRecord("p2", "v1", "2026-12-04T08:00:00Z", 60300.0, "entered", 15.0, 1560.0, 104.0, false, "confirmed", "manual"),
+        )
+        val (kml, cpk) = DieselFuelAndAirAnalyzer.summarizeFillupMileage(dupPartials)
+        assertThat(kml).isWithin(0.01).of(20.0)
+        assertThat(cpk).isWithin(0.01).of(5.2)
+    }
+
+    @Test
+    fun imuAlignerKeepsLateralAxisNormalizedUnderMidTripPhoneTilt() {
+        val gridT = DoubleArray(80) { it * 0.25 }
+        val speed = DoubleArray(80) { i ->
+            val t = gridT[i]
+            when {
+                t < 2.0 -> 10.0
+                t <= 6.0 -> 10.0 + 3.0 * (t - 2.0) * 3.6
+                else -> 53.2
+            }
+        }
+        // Phone starts flat (g = (0,0,9.81)), then tilts 30 deg around Y at t >= 10 s while car turns laterally at +4.0 m/s^2
+        val imu = mutableListOf<ImuSample>()
+        val tilt = Math.PI / 6.0
+        for (i in gridT.indices) {
+            val t = gridT[i]
+            if (t < 10.0) {
+                val aLong = if (t in 2.0..6.0) 3.0 else 0.0
+                imu.add(ImuSample(t, aLong.toFloat(), 0f, 0f, 0f, 0f, 9.81f, 0.05f))
+            } else {
+                // Gravity tilted in X-Z plane: g_hat = (sin(tilt), 0, cos(tilt)); pure lateral accel along Y = 4.0 m/s^2
+                imu.add(
+                    ImuSample(
+                        tSec = t,
+                        linAx = 0f,
+                        linAy = 4.0f,
+                        linAz = 0f,
+                        gravX = (9.81 * sin(tilt)).toFloat(),
+                        gravY = 0f,
+                        gravZ = (9.81 * cos(tilt)).toFloat(),
+                        gyroNormRadS = 0.05f,
+                    )
+                )
+            }
+        }
+        val aligned = ImuOrientationAligner.alignToGrid(imu, gridT, speed, 0.25)
+        assertThat(aligned).isNotNull()
+        val (_, aLat) = aligned!!
+        // After t=10 s (idx >= 40), lateral acceleration should remain unit-scaled at ~4.0 m/s^2 (not cos(30)=3.46)
+        assertThat(kotlin.math.abs(aLat[50])).isWithin(0.15).of(4.0)
     }
 }

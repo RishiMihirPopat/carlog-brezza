@@ -12,7 +12,12 @@ data/raw/*.jsonl
 data/raw/*.json
 config/carlog.toml
 capabilities.json
+config/capabilities.json
 elm.log
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Android / Gradle
 .gradle/

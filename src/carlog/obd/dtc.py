@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from functools import lru_cache
+import logging
 from pathlib import Path
 
 from carlog.obd.elm327 import ELM327, parse_isotp_payloads
 from carlog.obd.pids import MODE01_BY_PID
 from carlog.obd.transport import TransportError
+
+logger = logging.getLogger(__name__)
 
 _PREFIX_MAP = {
     0: "P",  # Powertrain
@@ -119,6 +122,7 @@ def parse_readiness_0101(data_4bytes: bytes) -> ReadinessReport | None:
         monitors.append(MonitorStatus(name=name, available=avail, complete=avail and not incomplete))
 
     # Non-continuous monitors: byte C = availability, byte D = incomplete
+    cycle_defs: tuple[tuple[str, int], ...]
     if is_diesel:
         cycle_defs = (
             ("NMHC Catalyst", 0),
@@ -163,7 +167,8 @@ def read_all_dtcs(elm: ELM327) -> list[DTCEntry]:
     for cmd, resp_sid, kind in modes:
         try:
             resp = elm.raw_query(cmd, timeout_s=3.0)
-        except TransportError:
+        except TransportError as exc:
+            logger.debug("DTC mode %s (%s) query failed: %s", cmd, kind, exc)
             continue
         seen: set[str] = set()
         for payload in parse_isotp_payloads(resp):
@@ -178,7 +183,8 @@ def read_readiness(elm: ELM327) -> ReadinessReport | None:
     """Query Mode 01 PID 01 readiness monitors."""
     try:
         resp = elm.raw_query("0101", timeout_s=2.5)
-    except TransportError:
+    except TransportError as exc:
+        logger.debug("Readiness query (0101) failed: %s", exc)
         return None
     for payload in parse_isotp_payloads(resp):
         if len(payload) >= 6 and payload[0] == 0x41 and payload[1] == 0x01:
@@ -196,7 +202,8 @@ def read_freeze_frame(elm: ELM327, frame_no: int = 0) -> dict[str, float | str]:
                 code = decode_dtc_pair(payload[3], payload[4])
                 if code:
                     snapshot["trigger_dtc"] = code
-    except TransportError:
+    except TransportError as exc:
+        logger.debug("Freeze-frame trigger DTC query failed: %s", exc)
         return snapshot
 
     for pid in (0x0C, 0x0D, 0x04, 0x05, 0x0B):
@@ -205,7 +212,8 @@ def read_freeze_frame(elm: ELM327, frame_no: int = 0) -> dict[str, float | str]:
             continue
         try:
             resp = elm.raw_query(f"02{pid:02X}{frame_no:02X}", timeout_s=1.5)
-        except TransportError:
+        except TransportError as exc:
+            logger.debug("Freeze-frame PID 02%02X query failed: %s", pid, exc)
             continue
         for payload in parse_isotp_payloads(resp):
             if (

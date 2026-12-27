@@ -138,7 +138,7 @@ def estimate_gears(
         gears[engaged_candidates] = assigned
 
     # Debounce brief (< 1.0 s) transient gear matches caused by RPM sweeping during clutch presses
-    min_hold_steps = max(2, int(round(1.0 / dt_s)))
+    min_hold_steps = max(2, round(1.0 / dt_s))
     for g_run, r_start, r_end in _gear_runs(gears):
         if g_run != 0 and (r_end - r_start) < min_hold_steps:
             gears[r_start:r_end] = 0
@@ -153,8 +153,8 @@ def estimate_gears(
     }
 
     # Detect upshift RPMs: when stable gear transitions from g to g+1 within <= 4 s
-    max_shift_gap_steps = max(2, int(round(4.0 / dt_s)))
-    min_hold_steps = max(2, int(round(1.0 / dt_s)))
+    max_shift_gap_steps = max(2, round(4.0 / dt_s))
+    min_hold_steps = max(2, round(1.0 / dt_s))
     upshift_rpms: dict[str, list[float]] = {}
     all_upshift_rpms: list[float] = []
 
@@ -170,7 +170,7 @@ def estimate_gears(
         g_next, start_n, end_n = next_run
         if g_next == g_curr + 1 and (end_n - start_n) >= min_hold_steps:
             # Peak RPM in the final 1.5 s of g_curr before clutch disengagement
-            lookback = max(start_c, end_c - max(2, int(round(1.5 / dt_s))))
+            lookback = max(start_c, end_c - max(2, round(1.5 / dt_s)))
             shift_rpm = float(np.max(rpm[lookback:end_c]))
             key = f"{g_curr}->{g_next}"
             upshift_rpms.setdefault(key, []).append(shift_rpm)

@@ -19,7 +19,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-cov>=5.0",
     "ELM327-emulator>=3.0.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "pandas-stubs>=2.2",
+    "types-pyserial>=3.5",
 ]
 
 [project.scripts]
@@ -29,4 +34,28 @@ carlog = "carlog.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-carlog = ["storage/*.sql", "data/*.csv"]
+carlog = ["py.typed", "storage/*.sql", "data/*.csv"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "FURB"]
+ignore = ["E501", "FURB166"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["carlog"]
+force-sort-within-sections = true
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = false
+warn_unused_ignores = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

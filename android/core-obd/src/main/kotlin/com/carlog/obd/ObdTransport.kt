@@ -59,21 +59,22 @@ class JsonlReplayTransport(rawLines: List<String>) : ObdTransport {
     private var cursor = 0
     private var opened = false
     private var currentT = 0.0
+    val skippedMalformedLines: Int
 
     init {
-        val parser = Json { ignoreUnknownKeys = true }
-        records = rawLines.mapNotNull { line ->
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) null else {
-                val obj = parser.parseToJsonElement(trimmed) as JsonObject
-                RawJsonlEntry(
-                    t = obj["t"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    cmd = obj["cmd"]?.jsonPrimitive?.content ?: "",
-                    resp = obj["resp"]?.jsonPrimitive?.content ?: "",
-                    error = obj["error"]?.jsonPrimitive?.content,
-                )
+        var skipped = 0
+        val parsed = ArrayList<RawJsonlEntry>(rawLines.size)
+        for (line in rawLines) {
+            if (line.isBlank()) continue
+            val entry = parseLineOrNull(line)
+            if (entry != null) {
+                parsed.add(entry)
+            } else {
+                skipped++
             }
         }
+        records = parsed
+        skippedMalformedLines = skipped
         if (records.isNotEmpty()) {
             currentT = records.first().t
         }
@@ -82,6 +83,26 @@ class JsonlReplayTransport(rawLines: List<String>) : ObdTransport {
     override val isOpen: Boolean get() = opened
 
     val allRecords: List<RawJsonlEntry> get() = records
+
+    companion object {
+        private val lenientJson = Json { ignoreUnknownKeys = true }
+
+        fun parseLineOrNull(line: String): RawJsonlEntry? {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return null
+            return try {
+                val obj = lenientJson.parseToJsonElement(trimmed) as? JsonObject ?: return null
+                RawJsonlEntry(
+                    t = obj["t"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                    cmd = obj["cmd"]?.jsonPrimitive?.content ?: "",
+                    resp = obj["resp"]?.jsonPrimitive?.content ?: "",
+                    error = obj["error"]?.jsonPrimitive?.content,
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
 
     override suspend fun open() {
         cursor = 0

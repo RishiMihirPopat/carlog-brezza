@@ -82,13 +82,9 @@ def check_and_create_pending_fillup(
 
 
 def _trip_edge_fuel_level(repo: Repository, trip_id: str, edge: str) -> float | None:
-    rows = repo.conn.execute(
-        "SELECT value FROM samples WHERE trip_id = ? AND pid = 'fuel_level_pct' ORDER BY t ASC",
-        (trip_id,),
-    ).fetchall()
-    if not rows:
+    vals = repo.get_trip_metric_values(trip_id, "fuel_level_pct")
+    if not vals:
         return None
-    vals = [float(r["value"]) for r in rows]
     # Median of first/last 5 readings smooths out fuel slosh
     slice_vals = vals[:5] if edge == "start" else vals[-5:]
     return float(np.median(slice_vals))

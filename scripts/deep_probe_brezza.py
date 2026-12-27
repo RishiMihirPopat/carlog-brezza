@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, datetime
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import time
 
 from carlog.analytics import analyze_and_store_trip
 from carlog.config import load_config
+from carlog.obd.discovery import load_capabilities
 from carlog.obd.elm327 import ELM327
 from carlog.obd.poller import TieredPoller
 from carlog.obd.transport import SerialTransport, TransportError
@@ -18,11 +20,16 @@ from carlog.storage.db import open_db
 from carlog.storage.repository import Repository, utc_iso
 
 
-def open_with_retry(port: str, raw_jsonl: Path, retries: int = 4) -> RawLoggingTransport:
+def open_with_retry(
+    port: str,
+    raw_jsonl: Path,
+    baudrate: int = 38400,
+    retries: int = 4,
+) -> RawLoggingTransport:
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         print(f"[{attempt}/{retries}] Opening {port}...", flush=True)
-        tr = RawLoggingTransport(SerialTransport(port, baudrate=38400, timeout_s=3.5), raw_jsonl)
+        tr = RawLoggingTransport(SerialTransport(port, baudrate=baudrate, timeout_s=3.5), raw_jsonl)
         try:
             tr.open()
             return tr
@@ -42,19 +49,41 @@ def safe_cmd(tr: RawLoggingTransport, cmd: str, timeout_s: float = 3.0) -> str:
         return f"ERR: {exc}"
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    cfg = load_config()
+    parser = argparse.ArgumentParser(description="Deep read-only KWP2000 probe for 2016 Vitara Brezza.")
+    parser.add_argument(
+        "--port",
+        "-p",
+        default=cfg.adapter.port,
+        help=f"Serial port or socket:// URL (default from config: {cfg.adapter.port})",
+    )
+    parser.add_argument(
+        "--baudrate",
+        type=int,
+        default=cfg.adapter.baudrate,
+        help=f"Adapter baudrate (default: {cfg.adapter.baudrate})",
+    )
+    parser.add_argument(
+        "--capture-seconds",
+        type=float,
+        default=12.0,
+        help="Live benchmark capture duration in seconds (default: 12.0)",
+    )
+    args = parser.parse_args(argv)
+
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    raw_dir = Path("data/raw")
+    raw_dir = Path(cfg.storage.raw_log_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     probe_jsonl = raw_dir / f"brezza_deep_probe_{stamp}.jsonl"
     probe_summary_path = raw_dir / "brezza_deep_probe_latest.json"
 
-    results: dict[str, object] = {"timestamp_utc": utc_iso(), "port": "COM10"}
+    results: dict[str, object] = {"timestamp_utc": utc_iso(), "port": args.port}
 
-    tr = open_with_retry("COM10", probe_jsonl, retries=4)
+    tr = open_with_retry(args.port, probe_jsonl, baudrate=args.baudrate, retries=4)
     try:
         print("\n=== 1. ELM327 Adapter Identification & KWP2000 Init ===", flush=True)
-        adapter_info = {}
+        adapter_info: dict[str, str] = {}
         for cmd in ("ATZ", "ATE0", "ATL0", "ATS1", "ATI", "AT@1", "ATRV", "ATSP5"):
             adapter_info[cmd] = safe_cmd(tr, cmd, timeout_s=4.0)
 
@@ -149,31 +178,33 @@ def main() -> None:
         safe_cmd(tr, "ATSP5")
         safe_cmd(tr, "ATAT2")  # Aggressive adaptive timing for faster KWP turnaround
 
-        print("\n=== 6. Speed Benchmark with Adaptive Timing (ATAT2) & Live 12s Capture ===", flush=True)
+        print("\n=== 6. Speed Benchmark with Adaptive Timing (ATAT2) & Live Capture ===", flush=True)
         elm = ELM327(tr)
-        cfg = load_config()
+        caps = load_capabilities(cfg.storage.capabilities_path)
+        if caps and caps.get("supported_mode01_hex"):
+            supported = {int(c[2:], 16) for c in caps["supported_mode01_hex"] if len(c) == 4}
+        else:
+            supported = elm.discover_supported_mode01()
+
         conn = open_db(cfg.storage.db_path)
-        repo = Repository(conn)
-        caps = json.loads(Path(cfg.storage.capabilities_path).read_text(encoding="utf-8"))
-        vid = repo.ensure_default_vehicle(cfg.vehicle, capabilities=caps)
+        with Repository(conn) as repo:
+            vid = repo.ensure_default_vehicle(cfg.vehicle, capabilities=caps)
+            poller = TieredPoller(elm=elm, supported_mode01=supported, multi_pid=False)
 
-        supported = {int(c[2:], 16) for c in caps["supported_mode01_hex"] if len(c) == 4}
-        poller = TieredPoller(elm=elm, supported_mode01=supported, multi_pid=False)
+            tid = repo.start_trip(vid, started_at=utc_iso())
+            t0 = time.perf_counter()
+            cycles = 0
+            all_pts: list[tuple[float, str, float]] = []
+            while (time.perf_counter() - t0) < max(1.0, float(args.capture_seconds)):
+                pts = poller.poll_cycle()
+                cycles += 1
+                for p in pts:
+                    all_pts.append((p.t, p.pid, p.value))
+            elapsed = time.perf_counter() - t0
 
-        tid = repo.start_trip(vid, started_at=utc_iso())
-        t0 = time.perf_counter()
-        cycles = 0
-        all_pts: list[tuple[float, str, float]] = []
-        while (time.perf_counter() - t0) < 12.0:
-            pts = poller.poll_cycle()
-            cycles += 1
-            for p in pts:
-                all_pts.append((p.t, p.pid, p.value))
-        elapsed = time.perf_counter() - t0
-
-        repo.insert_samples(tid, all_pts, commit=True)
-        repo.finish_trip(tid, ended_at=utc_iso(), status="complete")
-        stats = analyze_and_store_trip(tid, cfg, repo)
+            repo.insert_samples(tid, all_pts, commit=True)
+            repo.finish_trip(tid, ended_at=utc_iso(), status="complete")
+            stats = analyze_and_store_trip(tid, cfg, repo)
 
         hz = round(cycles / max(1e-6, elapsed), 2)
         vps = round(len(all_pts) / max(1e-6, elapsed), 2)
@@ -196,7 +227,8 @@ def main() -> None:
 
     probe_summary_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"\nSaved full probe dump to {probe_summary_path} and raw log to {probe_jsonl}", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main() or 0)
+    sys.exit(main())

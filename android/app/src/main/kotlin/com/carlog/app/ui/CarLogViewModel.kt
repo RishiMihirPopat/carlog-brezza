@@ -9,10 +9,6 @@ import com.carlog.analytics.DieselFuelAndAirAnalyzer
 import com.carlog.analytics.LiveTelemetryAccumulator
 import com.carlog.analytics.LiveTelemetrySnapshot
 import com.carlog.app.CarLogApp
-import com.carlog.model.SamplePoint
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import com.carlog.app.data.DtcLogEntity
 import com.carlog.app.data.EventEntity
 import com.carlog.app.data.FillupEntity
@@ -25,16 +21,53 @@ import com.carlog.model.FullTripStats
 import com.carlog.model.HealthAlert
 import com.carlog.model.HealthMetricTrend
 import com.carlog.model.MaintenanceStatusItem
+import com.carlog.model.RoutePreviewPoint
+import com.carlog.model.SamplePoint
+import com.carlog.model.TripRouteTrace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
+
+data class HomeUiState(
+    val latestTrip: TripEntity? = null,
+    val latestStats: FullTripStats? = null,
+    val recentTrips: List<TripEntity> = emptyList(),
+    val mileageSparkline: List<Double> = emptyList(),
+    val dailyBars: List<CapsuleBarItem> = emptyList(),
+    val avgMileageKmPerL: Double? = null,
+    val trueFillupKmPerL: Double? = null,
+    val estimatedOdoKm: Double? = null,
+    val latestCoolantC: Double? = null,
+    val latestBatteryV: Double? = null,
+    val totalDistanceKm: Double = 0.0,
+    val totalFuelLitres: Double = 0.0,
+    val totalCruiseKm: Double = 0.0,
+    val avgEcoScore: Double? = null,
+    val tripCount: Int = 0,
+    val pendingFillups: List<FillupEntity> = emptyList(),
+    val healthAlertCount: Int = 0,
+    val overdueServiceCount: Int = 0,
+)
 
 data class HealthUiState(
     val trends: List<HealthMetricTrend> = emptyList(),
@@ -55,6 +88,14 @@ data class MileageUiState(
     val estimatedOdoKm: Double? = null,
 )
 
+data class TripDetailUiState(
+    val trip: TripEntity? = null,
+    val stats: FullTripStats? = null,
+    val events: List<EventEntity> = emptyList(),
+    val routeTrace: TripRouteTrace? = null,
+    val routeLoading: Boolean = true,
+)
+
 class CarLogViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CarLogApp
     private val dao = app.database.dao()
@@ -64,6 +105,7 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
     val recorderStatus: StateFlow<RecorderStatus> = DriveSessionForegroundService.status
 
     private val _demoTelemetry = MutableStateFlow<LiveTelemetrySnapshot?>(null)
+    private val _demoRoutePoints = MutableStateFlow<List<RoutePreviewPoint>>(emptyList())
     private var demoJob: Job? = null
 
     val liveTelemetry: StateFlow<LiveTelemetrySnapshot> = combine(
@@ -71,12 +113,27 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
         _demoTelemetry,
         recorderStatus,
     ) { real, demo, rec ->
-        if (rec.running && real.isLiveObd) real else (demo ?: real)
+        if (rec.running && (real.isLiveObd || real.isLiveGpsOnly)) real else (demo ?: real)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LiveTelemetrySnapshot())
+
+    val liveRoutePoints: StateFlow<List<RoutePreviewPoint>> = combine(
+        DriveSessionForegroundService.liveRoutePoints,
+        _demoRoutePoints,
+        recorderStatus,
+    ) { realPts, demoPts, rec ->
+        if (rec.running && realPts.isNotEmpty()) realPts else demoPts
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val isDemoRunning: StateFlow<Boolean> = _demoTelemetry
         .map { it != null }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    private val _mapCacheSizeMb = MutableStateFlow(0.0)
+    val mapCacheSizeMb: StateFlow<Double> = _mapCacheSizeMb.asStateFlow()
+
+    init {
+        refreshMapCacheSize()
+    }
 
     private data class DemoStep(
         val rpm: Double,
@@ -95,12 +152,18 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             demoJob?.cancel()
             demoJob = null
             _demoTelemetry.value = null
+            _demoRoutePoints.value = emptyList()
             return
         }
-        demoJob = viewModelScope.launch {
+        demoJob = viewModelScope.launch(Dispatchers.Default) {
             val acc = LiveTelemetryAccumulator(config = config.value)
             val ratios = listOf(8.5, 15.5, 23.8, 33.2, 42.5)
+            val trail = ArrayDeque<RoutePreviewPoint>(240)
             var t = 0.0
+            var gpsCount = 0
+            // Smooth Hyderabad Necklace Road / Jubilee Hills scenic loop center
+            val centerLat = 17.4310
+            val centerLon = 78.4120
             while (isActive) {
                 val phase = t % 48.0
                 val step = when {
@@ -148,7 +211,31 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
                     SamplePoint(t, "battery_v", 14.2),
                     SamplePoint(t, "ecu_voltage_v", 14.48),
                 )
-                _demoTelemetry.value = acc.update(pts, t, isLiveObd = false, isDemoMode = true)
+                val angle = t * 0.065
+                val lat = centerLat + 0.014 * sin(angle) + 0.004 * sin(angle * 2.0)
+                val lon = centerLon + 0.018 * cos(angle)
+                val snap = acc.update(pts, t, isLiveObd = false, isDemoMode = true)
+                if ((t * 4.0).toInt() % 4 == 0) {
+                    gpsCount++
+                    if (trail.size >= 240) trail.removeFirst()
+                    trail.addLast(
+                        RoutePreviewPoint(
+                            lat = lat,
+                            lon = lon,
+                            speedKmh = snap.speedKmh,
+                            instantKmPerL = snap.instantKmPerL,
+                        )
+                    )
+                    _demoRoutePoints.value = trail.toList()
+                }
+                _demoTelemetry.value = snap.copy(
+                    gpsHasFix = true,
+                    gpsAccuracyM = 4.2f,
+                    gpsPointsCount = gpsCount,
+                    gpsLat = lat,
+                    gpsLon = lon,
+                    altitudeM = 548.0 + 14.0 * sin(angle),
+                )
                 delay(250L)
                 t += 0.25
             }
@@ -168,12 +255,13 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
     ) { fillupsDesc, tripsDesc, _ ->
         val confirmedAsc = fillupsDesc.filter { it.status == "confirmed" }.reversed().map { it.toModel() }
         val (trueKml, trueCpk) = DieselFuelAndAirAnalyzer.summarizeFillupMileage(confirmedAsc)
-        val totDist = tripsDesc.sumOf { it.distanceKm ?: 0.0 }
-        val totFuel = tripsDesc.sumOf { it.fuelLEst ?: 0.0 }
-        val cityDist = tripsDesc.filter { it.driveType == "city" }.sumOf { it.distanceKm ?: 0.0 }
-        val cityFuel = tripsDesc.filter { it.driveType == "city" }.sumOf { it.fuelLEst ?: 0.0 }
-        val hwyDist = tripsDesc.filter { it.driveType == "highway" }.sumOf { it.distanceKm ?: 0.0 }
-        val hwyFuel = tripsDesc.filter { it.driveType == "highway" }.sumOf { it.fuelLEst ?: 0.0 }
+        val obdTrips = tripsDesc.filter { it.fuelMethod != "gps_only_no_obd" }
+        val totDist = obdTrips.sumOf { it.distanceKm ?: 0.0 }
+        val totFuel = obdTrips.sumOf { it.fuelLEst ?: 0.0 }
+        val cityDist = obdTrips.filter { it.driveType == "city" }.sumOf { it.distanceKm ?: 0.0 }
+        val cityFuel = obdTrips.filter { it.driveType == "city" }.sumOf { it.fuelLEst ?: 0.0 }
+        val hwyDist = obdTrips.filter { it.driveType == "highway" }.sumOf { it.distanceKm ?: 0.0 }
+        val hwyFuel = obdTrips.filter { it.driveType == "highway" }.sumOf { it.fuelLEst ?: 0.0 }
         val odo = repo.estimateCurrentOdometerKm()
 
         MileageUiState(
@@ -186,7 +274,8 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             highwayKmPerL = if (hwyFuel >= 0.05) hwyDist / hwyFuel else null,
             estimatedOdoKm = odo,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MileageUiState())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MileageUiState())
 
     val healthState: StateFlow<HealthUiState> = combine(
         dao.observeHealthSnapshotsAsc(),
@@ -211,19 +300,126 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             maintenance = evaluatedMaint,
             estimatedOdoKm = odo,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HealthUiState())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HealthUiState())
+
+    val homeState: StateFlow<HomeUiState> = combine(
+        dao.observeTripsDesc(),
+        dao.observeAllTripStats(),
+        mileageState,
+        healthState,
+    ) { tripsDesc, allStatsRows, mileage, health ->
+        val latest = tripsDesc.firstOrNull()
+        val statsById = allStatsRows.associateBy { it.tripId }
+        val latestStats = latest?.let { repo.parseStats(statsById[it.id]?.statsJson) }
+
+        val sparkline = tripsDesc
+            .asReversed()
+            .mapNotNull { tr ->
+                val f = tr.fuelLEst ?: 0.0
+                val d = tr.distanceKm ?: 0.0
+                if (tr.fuelMethod != "gps_only_no_obd" && f >= 0.02 && d >= 0.2) (d / f).coerceIn(4.0, 40.0) else null
+            }
+            .takeLast(12)
+
+        // Build up to 7 recent drives / daily bars for the capsule bar chart
+        val dailyBars = tripsDesc
+            .take(7)
+            .asReversed()
+            .mapIndexed { idx, tr ->
+                val dayLabel = tr.startedAt.substring(8, 10).takeIf { tr.startedAt.length >= 10 } ?: "T${idx + 1}"
+                val dist = (tr.distanceKm ?: 0.0).coerceAtLeast(0.1)
+                val kml = if (tr.fuelMethod != "gps_only_no_obd" && (tr.fuelLEst ?: 0.0) >= 0.02) {
+                    fmt("%.1f km/L", dist / tr.fuelLEst!!)
+                } else {
+                    "GPS only"
+                }
+                CapsuleBarItem(
+                    label = dayLabel,
+                    value = dist,
+                    subtitle = fmt("%.1f km · %s", dist, kml),
+                    tripId = tr.id,
+                )
+            }
+
+        val totalDist = tripsDesc.sumOf { it.distanceKm ?: 0.0 }
+        val obdFuel = tripsDesc.filter { it.fuelMethod != "gps_only_no_obd" }.sumOf { it.fuelLEst ?: 0.0 }
+        val totalCruise = tripsDesc.sumOf { it.cruiseDistanceKm ?: 0.0 }
+        val avgEco = tripsDesc.mapNotNull { it.ecoScore }.takeIf { it.isNotEmpty() }?.average()
+        val overdueCount = health.maintenance.count { it.status == "overdue" }
+
+        HomeUiState(
+            latestTrip = latest,
+            latestStats = latestStats,
+            recentTrips = tripsDesc,
+            mileageSparkline = sparkline,
+            dailyBars = dailyBars,
+            avgMileageKmPerL = mileage.trueKmPerL ?: mileage.estOverallKmPerL,
+            trueFillupKmPerL = mileage.trueKmPerL,
+            estimatedOdoKm = mileage.estimatedOdoKm ?: health.estimatedOdoKm,
+            latestCoolantC = latestStats?.engineHealth?.maxCoolantC,
+            latestBatteryV = latestStats?.engineHealth?.chargingVoltageV ?: latestStats?.engineHealth?.restingBatteryV,
+            totalDistanceKm = totalDist,
+            totalFuelLitres = obdFuel,
+            totalCruiseKm = totalCruise,
+            avgEcoScore = avgEco,
+            tripCount = tripsDesc.size,
+            pendingFillups = mileage.pendingFillups,
+            healthAlertCount = health.alerts.size,
+            overdueServiceCount = overdueCount,
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeUiState())
 
     fun observeTrip(tripId: String): Flow<TripEntity?> = dao.observeTrip(tripId)
 
     fun observeTripStats(tripId: String): Flow<FullTripStats?> =
-        dao.observeTripStats(tripId).map { repo.parseStats(it?.statsJson) }
+        dao.observeTripStats(tripId)
+            .map { repo.parseStats(it?.statsJson) }
+            .flowOn(Dispatchers.Default)
 
     fun observeTripEvents(tripId: String): Flow<List<EventEntity>> = dao.observeEventsForTrip(tripId)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeTripDetail(tripId: String): Flow<TripDetailUiState> {
+        val routeFlow = dao.observeTrip(tripId)
+            .map { it?.updatedAt }
+            .distinctUntilChanged()
+            .flatMapLatest {
+                flow {
+                    emit(null as TripRouteTrace? to true)
+                    val trace = runCatching { repo.buildTripRouteTrace(tripId) }
+                        .getOrDefault(TripRouteTrace(emptyList()))
+                    emit(trace to false)
+                }
+            }
+            .flowOn(Dispatchers.Default)
+
+        return combine(
+            observeTrip(tripId),
+            observeTripStats(tripId),
+            observeTripEvents(tripId),
+            routeFlow,
+        ) { trip, stats, events, (trace, loading) ->
+            TripDetailUiState(
+                trip = trip,
+                stats = stats,
+                events = events,
+                routeTrace = trace,
+                routeLoading = loading,
+            )
+        }.flowOn(Dispatchers.Default)
+    }
 
     fun addManualFillup(amountInr: Double?, litres: Double?, pricePerL: Double?, odoKm: Double?, fullTank: Boolean) {
         viewModelScope.launch {
             val f = repo.addFillup(amountInr, litres, pricePerL, odoKm, fullTank, status = "confirmed", source = "manual")
-            _statusBanner.value = "Logged fill-up: %.2f L (₹%.0f) & recalibrated".format(f.litres, f.amountInr)
+            _statusBanner.value = String.format(
+                Locale.getDefault(),
+                "Logged fill-up: %.2f L (₹%.0f) & recalibrated",
+                f.litres,
+                f.amountInr,
+            )
         }
     }
 
@@ -241,7 +437,7 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
     fun updateOdometer(km: Double) {
         viewModelScope.launch {
             repo.addOdometerReading(km)
-            _statusBanner.value = "Odometer anchored at %.1f km".format(km)
+            _statusBanner.value = String.format(Locale.getDefault(), "Odometer anchored at %.1f km", km)
         }
     }
 
@@ -260,6 +456,38 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val n = repo.recomputeAllTrips()
             _statusBanner.value = "Recomputed $n trip(s) with current thresholds"
+        }
+    }
+
+    fun createSampleGpsTrip(onCreated: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            val tid = withContext(Dispatchers.IO) { repo.saveDemoTripWithGps() }
+            _statusBanner.value = "Created sample Brezza GPS + OBD drive (${tid.take(6)})"
+            onCreated?.invoke(tid)
+        }
+    }
+
+    fun refreshMapCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.cacheDir, "osmdroid")
+            val bytes = if (dir.exists()) {
+                dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            } else {
+                0L
+            }
+            _mapCacheSizeMb.value = bytes / (1024.0 * 1024.0)
+        }
+    }
+
+    fun clearMapTileCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val tiles = File(app.cacheDir, "osmdroid/tiles")
+            if (tiles.exists()) {
+                runCatching { tiles.deleteRecursively() }
+                tiles.mkdirs()
+            }
+            _mapCacheSizeMb.value = 0.0
+            _statusBanner.value = "Cleared OpenStreetMap tile cache"
         }
     }
 

@@ -9,9 +9,9 @@ kotlin {
 
 dependencies {
     api(project(":core-model"))
-    implementation(project(":core-obd"))
     api(libs.kotlinx.serialization.json)
 
+    testImplementation(project(":core-obd"))
     testImplementation(libs.junit)
     testImplementation(libs.truth)
 }

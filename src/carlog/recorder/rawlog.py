@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import time
-from typing import TextIO
+from typing import Any, TextIO
 
 from carlog.obd.transport import Transport, TransportError, clean_elm_text
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayExhaustedError(TransportError):
@@ -23,10 +26,10 @@ class RawLoggingTransport(Transport):
         self._fp: TextIO | None = None
 
     def open(self) -> None:
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._fp is None:
-            self._fp = self.log_path.open("a", encoding="utf-8")
         self.inner.open()
+        if self._fp is None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._fp = self.log_path.open("a", encoding="utf-8")
 
     def close(self) -> None:
         try:
@@ -75,21 +78,44 @@ class ReplayTransport(Transport):
 
     def __init__(self, log_path: str | Path) -> None:
         self.log_path = Path(log_path)
-        self._records: list[dict[str, object]] = []
+        self._records: list[dict[str, Any]] = []
         self._cursor = 0
         self._open = False
         self._current_t: float = 0.0
+        self.skipped_malformed_lines: int = 0
 
     def open(self) -> None:
         if not self.log_path.is_file():
             raise TransportError(f"Replay file not found: {self.log_path}")
-        records: list[dict[str, object]] = []
-        with self.log_path.open("r", encoding="utf-8") as f:
-            for line in f:
+        records: list[dict[str, Any]] = []
+        skipped = 0
+        with self.log_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line_no, line in enumerate(f, start=1):
                 stripped = line.strip()
-                if stripped:
-                    records.append(json.loads(stripped))
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    skipped += 1
+                    logger.warning(
+                        "Skipping malformed/truncated JSONL line %d in %s: %s",
+                        line_no,
+                        self.log_path.name,
+                        exc,
+                    )
+                    continue
+                if not isinstance(parsed, dict):
+                    skipped += 1
+                    logger.warning(
+                        "Skipping non-object JSONL line %d in %s",
+                        line_no,
+                        self.log_path.name,
+                    )
+                    continue
+                records.append(parsed)
         self._records = records
+        self.skipped_malformed_lines = skipped
         self._cursor = 0
         if records:
             self._current_t = float(records[0].get("t", time.time()))
@@ -135,7 +161,7 @@ class ReplayTransport(Transport):
 
         self._cursor += 1
         self._current_t = float(rec.get("t", self._current_t))
-        if "error" in rec and rec["error"]:
+        if rec.get("error"):
             raise TransportError(str(rec["error"]))
         raw_resp = str(rec.get("resp", ""))
         return clean_elm_text(raw_resp, echoed_cmd=cmd)

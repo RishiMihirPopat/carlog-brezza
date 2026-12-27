@@ -9,12 +9,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import androidx.annotation.RequiresApi
 import com.carlog.app.CarLogApp
 
 /**
  * Primary zero-touch trigger: Android CompanionDeviceService binds automatically when
  * `OBDII` (00:1D:A5:68:98:8A) comes into Bluetooth range, granting the official FGS launch exemption.
  */
+@RequiresApi(Build.VERSION_CODES.S)
 class ObdCompanionService : CompanionDeviceService() {
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -62,9 +64,9 @@ class CarModeBroadcastReceiver : BroadcastReceiver() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 }
-                val addr = device?.address?.uppercase() ?: ""
-                val name = runCatching { device?.name?.uppercase() ?: "" }.getOrDefault("")
-                if (addr == cfg.adapterMac.uppercase() || name.contains("OBD") || name.contains("SUZUKI") || name.contains("AAWireless", ignoreCase = true) || name.contains("ANDROIDAUTO")) {
+                val addr = device?.address?.uppercase(java.util.Locale.US) ?: ""
+                val name = runCatching { device?.name?.uppercase(java.util.Locale.US) ?: "" }.getOrDefault("")
+                if (addr == cfg.adapterMac.uppercase(java.util.Locale.US) || name.contains("OBD") || name.contains("SUZUKI") || name.contains("AAWireless", ignoreCase = true) || name.contains("ANDROIDAUTO")) {
                     runCatching { DriveSessionForegroundService.start(context) }
                 }
             }

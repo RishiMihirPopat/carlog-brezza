@@ -109,9 +109,9 @@ enum class TripLifecycleState {
  */
 class TripLifecycleMachine(
     private val endGraceSeconds: Double = 90.0,
-    private val onTripStarted: (startedAtSec: Double, restingBatteryV: Double?, crankMinV: Double?) -> String,
-    private val onSamplesBuffered: (tripId: String, samples: List<SamplePoint>) -> Unit,
-    private val onTripFinalized: (tripId: String, endedAtSec: Double, status: String) -> Unit,
+    private val onTripStarted: suspend (startedAtSec: Double, restingBatteryV: Double?, crankMinV: Double?) -> String,
+    private val onSamplesBuffered: suspend (tripId: String, samples: List<SamplePoint>) -> Unit,
+    private val onTripFinalized: suspend (tripId: String, endedAtSec: Double, status: String) -> Unit,
 ) {
     var state: TripLifecycleState = TripLifecycleState.DISCONNECTED
         private set
@@ -121,6 +121,7 @@ class TripLifecycleMachine(
     private var endingSinceSec: Double? = null
     private var lastRunningSec: Double? = null
     private var sawZeroRpmWhileEnding: Boolean = false
+    private val endingSamplesBuffer = mutableListOf<SamplePoint>()
     private val preStartVoltages = mutableListOf<Pair<Double, Double>>()
     var restingVoltageV: Double? = null
         private set
@@ -131,7 +132,7 @@ class TripLifecycleMachine(
         state = TripLifecycleState.CONNECTED
     }
 
-    fun onDisconnected(nowSec: Double) {
+    suspend fun onDisconnected(nowSec: Double) {
         val tid = currentTripId
         if (tid != null && (state == TripLifecycleState.IN_TRIP || state == TripLifecycleState.ENDING)) {
             val engineAlreadyOff = state == TripLifecycleState.ENDING && (
@@ -144,8 +145,13 @@ class TripLifecycleMachine(
         state = TripLifecycleState.DISCONNECTED
     }
 
-    fun step(nowSec: Double, samples: List<SamplePoint>) {
-        val byName = samples.associate { it.pid to it.value }
+    suspend fun step(nowSec: Double, samples: List<SamplePoint>) {
+        val byName = LinkedHashMap<String, Double>(samples.size)
+        for (s in samples) {
+            if (s.value.isFinite()) {
+                byName[s.pid] = s.value
+            }
+        }
         val rpm = byName["rpm"]
         val battV = byName["battery_v"]
         val running = rpm != null && rpm > 0.0
@@ -171,24 +177,34 @@ class TripLifecycleMachine(
             }
             TripLifecycleState.IN_TRIP -> {
                 val tid = currentTripId ?: return
-                onSamplesBuffered(tid, samples)
                 if (running) {
+                    onSamplesBuffered(tid, samples)
                     lastRunningSec = nowSec
                 } else {
                     state = TripLifecycleState.ENDING
                     endingSinceSec = nowSec
                     sawZeroRpmWhileEnding = (rpm != null && rpm == 0.0)
+                    endingSamplesBuffer.addAll(samples)
                 }
             }
             TripLifecycleState.ENDING -> {
                 val tid = currentTripId ?: return
-                onSamplesBuffered(tid, samples)
                 if (running) {
                     state = TripLifecycleState.IN_TRIP
                     endingSinceSec = null
                     sawZeroRpmWhileEnding = false
                     lastRunningSec = nowSec
+                    if (endingSamplesBuffer.isNotEmpty()) {
+                        val merged = ArrayList<SamplePoint>(endingSamplesBuffer.size + samples.size)
+                        merged.addAll(endingSamplesBuffer)
+                        merged.addAll(samples)
+                        endingSamplesBuffer.clear()
+                        onSamplesBuffered(tid, merged)
+                    } else {
+                        onSamplesBuffered(tid, samples)
+                    }
                 } else {
+                    endingSamplesBuffer.addAll(samples)
                     if (rpm != null && rpm == 0.0) {
                         sawZeroRpmWhileEnding = true
                     }
@@ -207,17 +223,18 @@ class TripLifecycleMachine(
         preStartVoltages.removeAll { (ts, _) -> (t - ts) > 30.0 }
         preStartVoltages.add(t to v)
         val resting = preStartVoltages.map { it.second }.filter { it in 11.5..13.4 }.sorted()
-        if (resting.isNotEmpty()) restingVoltageV = resting[resting.size / 2]
+        restingVoltageV = if (resting.isNotEmpty()) resting[resting.size / 2] else null
         val minV = preStartVoltages.minOf { it.second }
-        if (minV < 11.5) crankMinVoltageV = minV
+        crankMinVoltageV = if (minV < 11.5) minV else null
     }
 
-    private fun beginTrip(t: Double, initialSamples: List<SamplePoint>) {
+    private suspend fun beginTrip(t: Double, initialSamples: List<SamplePoint>) {
         val tid = onTripStarted(t, restingVoltageV, crankMinVoltageV)
         currentTripId = tid
         state = TripLifecycleState.IN_TRIP
         endingSinceSec = null
         sawZeroRpmWhileEnding = false
+        endingSamplesBuffer.clear()
         lastRunningSec = t
         preStartVoltages.clear()
         restingVoltageV = null
@@ -225,11 +242,12 @@ class TripLifecycleMachine(
         if (initialSamples.isNotEmpty()) onSamplesBuffered(tid, initialSamples)
     }
 
-    private fun finalizeTrip(endSec: Double, status: String) {
+    private suspend fun finalizeTrip(endSec: Double, status: String) {
         val tid = currentTripId ?: return
         currentTripId = null
         endingSinceSec = null
         sawZeroRpmWhileEnding = false
+        endingSamplesBuffer.clear()
         lastRunningSec = null
         onTripFinalized(tid, endSec, status)
     }

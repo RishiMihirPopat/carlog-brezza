@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+import logging
 import os
 from pathlib import Path
 import tomllib
-from typing import Any
+from typing import Any, TypeVar
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -87,12 +91,44 @@ class AppConfig:
     health: HealthConfig = field(default_factory=HealthConfig)
 
 
-def _populate_dataclass(cls: type, raw: dict[str, Any] | None) -> Any:
+def _populate_dataclass(cls: type[_T], raw: dict[str, Any] | None, section: str) -> _T:
     if not raw:
         return cls()
-    valid_keys = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config section [{section}] must be a TOML table")
+    valid_keys = {f.name for f in fields(cls)}  # type: ignore[arg-type]
+    unknown = sorted(set(raw.keys()) - valid_keys)
+    if unknown:
+        logger.warning("Ignoring unknown config key(s) in [%s]: %s", section, ", ".join(unknown))
     filtered = {k: v for k, v in raw.items() if k in valid_keys}
     return cls(**filtered)
+
+
+def validate_config(cfg: AppConfig) -> AppConfig:
+    """Validate critical numeric invariants on AppConfig so bad TOML fails fast."""
+    if cfg.vehicle.engine_cc <= 0:
+        raise ValueError("vehicle.engine_cc must be > 0")
+    if cfg.vehicle.tank_litres <= 0:
+        raise ValueError("vehicle.tank_litres must be > 0")
+    if cfg.adapter.baudrate <= 0:
+        raise ValueError("adapter.baudrate must be > 0")
+    if cfg.adapter.timeout_s <= 0:
+        raise ValueError("adapter.timeout_s must be > 0")
+    if cfg.storage.commit_interval_s <= 0:
+        raise ValueError("storage.commit_interval_s must be > 0")
+    if cfg.trip.end_grace_s < 0:
+        raise ValueError("trip.end_grace_s must be >= 0")
+    if cfg.fuel.price_per_litre <= 0:
+        raise ValueError("fuel.price_per_litre must be > 0")
+    if cfg.fuel.c_load_seed <= 0 or cfg.fuel.c_idle_seed < 0:
+        raise ValueError("fuel seed constants must be non-negative (c_load_seed > 0)")
+    if cfg.health.baseline_window < 1:
+        raise ValueError("health.baseline_window must be >= 1")
+    if cfg.health.charge_min_v >= cfg.health.charge_max_v:
+        raise ValueError("health.charge_min_v must be less than health.charge_max_v")
+    if cfg.health.drift_z_threshold <= 0:
+        raise ValueError("health.drift_z_threshold must be > 0")
+    return cfg
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -112,14 +148,23 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         if candidate.is_file():
             with candidate.open("rb") as f:
                 data = tomllib.load(f)
-            return AppConfig(
-                vehicle=_populate_dataclass(VehicleConfig, data.get("vehicle")),
-                adapter=_populate_dataclass(AdapterConfig, data.get("adapter")),
-                storage=_populate_dataclass(StorageConfig, data.get("storage")),
-                trip=_populate_dataclass(TripConfig, data.get("trip")),
-                behaviour=_populate_dataclass(BehaviourConfig, data.get("behaviour")),
-                fuel=_populate_dataclass(FuelConfig, data.get("fuel")),
-                health=_populate_dataclass(HealthConfig, data.get("health")),
+            known_sections = {"vehicle", "adapter", "storage", "trip", "behaviour", "fuel", "health"}
+            extra_sections = sorted(set(data.keys()) - known_sections)
+            if extra_sections:
+                logger.warning(
+                    "Ignoring unknown config section(s) in %s: %s",
+                    candidate,
+                    ", ".join(extra_sections),
+                )
+            cfg = AppConfig(
+                vehicle=_populate_dataclass(VehicleConfig, data.get("vehicle"), "vehicle"),
+                adapter=_populate_dataclass(AdapterConfig, data.get("adapter"), "adapter"),
+                storage=_populate_dataclass(StorageConfig, data.get("storage"), "storage"),
+                trip=_populate_dataclass(TripConfig, data.get("trip"), "trip"),
+                behaviour=_populate_dataclass(BehaviourConfig, data.get("behaviour"), "behaviour"),
+                fuel=_populate_dataclass(FuelConfig, data.get("fuel"), "fuel"),
+                health=_populate_dataclass(HealthConfig, data.get("health"), "health"),
             )
+            return validate_config(cfg)
 
     return AppConfig()

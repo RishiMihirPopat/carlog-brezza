@@ -28,6 +28,8 @@ class UniformGrid(
 }
 
 object SeriesMath {
+    const val MAX_GRID_STEPS: Int = 288_000 // 20 hours at 4 Hz (0.25 s)
+
     private val FAST_INTERP_METRICS = setOf(
         "rpm", "speed_kmh", "engine_load_pct", "fuel_rate_lph",
     )
@@ -37,19 +39,59 @@ object SeriesMath {
         gpsSamples: List<GpsSample> = emptyList(),
         imuSamples: List<ImuSample> = emptyList(),
         dtS: Double = 0.25,
+        maxSteps: Int = MAX_GRID_STEPS,
     ): UniformGrid {
-        if (samples.isEmpty() && gpsSamples.isEmpty()) {
+        if (dtS <= 0.0 || maxSteps <= 0) {
+            return UniformGrid(DoubleArray(0), dtS, emptyMap(), emptyList())
+        }
+        val finiteSamples = samples.filter { it.tSec.isFinite() && it.value.isFinite() }
+        val finiteGps = gpsSamples.filter { it.tSec.isFinite() && it.lat.isFinite() && it.lon.isFinite() }
+        if (finiteSamples.isEmpty() && finiteGps.isEmpty()) {
             return UniformGrid(DoubleArray(0), dtS, emptyMap(), emptyList())
         }
 
-        val sorted = samples.sortedBy { it.tSec }
-        val tMin = sorted.firstOrNull()?.tSec ?: gpsSamples.minOf { it.tSec }
-        val tMax = maxOf(
-            sorted.lastOrNull()?.tSec ?: tMin,
-            gpsSamples.maxOfOrNull { it.tSec } ?: tMin,
-        )
+        var sorted = finiteSamples.sortedBy { it.tSec }
+        var cleanGps = finiteGps
+            .filter { (it.accuracyM ?: 10f) <= TripRouteBuilder.MAX_ACCURACY_M }
+            .sortedBy { it.tSec }
 
-        val nSteps = maxOf(1, floor((tMax - tMin) / dtS).toInt() + 1)
+        var tMin = minOf(
+            sorted.firstOrNull()?.tSec ?: Double.POSITIVE_INFINITY,
+            cleanGps.firstOrNull()?.tSec ?: Double.POSITIVE_INFINITY,
+        )
+        var tMax = maxOf(
+            sorted.lastOrNull()?.tSec ?: Double.NEGATIVE_INFINITY,
+            cleanGps.lastOrNull()?.tSec ?: Double.NEGATIVE_INFINITY,
+        )
+        if (!tMin.isFinite() || !tMax.isFinite()) {
+            return UniformGrid(DoubleArray(0), dtS, emptyMap(), emptyList())
+        }
+
+        // Guard against clock jumps / outlier timestamps allocating massive dense grids
+        val maxSpanS = (maxSteps - 1).toDouble() * dtS
+        if ((tMax - tMin) > maxSpanS) {
+            val allTimes = buildList(sorted.size + cleanGps.size) {
+                sorted.forEach { add(it.tSec) }
+                cleanGps.forEach { add(it.tSec) }
+            }
+            val tMed = median(allTimes)
+            val halfSpan = maxSpanS / 2.0
+            sorted = sorted.filter { it.tSec in (tMed - halfSpan)..(tMed + halfSpan) }
+            cleanGps = cleanGps.filter { it.tSec in (tMed - halfSpan)..(tMed + halfSpan) }
+            if (sorted.isEmpty() && cleanGps.isEmpty()) {
+                return UniformGrid(DoubleArray(0), dtS, emptyMap(), emptyList())
+            }
+            tMin = minOf(
+                sorted.firstOrNull()?.tSec ?: Double.POSITIVE_INFINITY,
+                cleanGps.firstOrNull()?.tSec ?: Double.POSITIVE_INFINITY,
+            )
+            tMax = maxOf(
+                sorted.lastOrNull()?.tSec ?: Double.NEGATIVE_INFINITY,
+                cleanGps.lastOrNull()?.tSec ?: Double.NEGATIVE_INFINITY,
+            )
+        }
+
+        val nSteps = (floor((tMax - tMin) / dtS).toInt() + 1).coerceIn(1, maxSteps)
         val gridT = DoubleArray(nSteps) { idx -> tMin + idx * dtS }
 
         val byPid = sorted.groupBy { it.pid }
@@ -75,19 +117,17 @@ object SeriesMath {
         }
 
         // Fuse 1 Hz GPS speed & altitude if present
-        val cleanGps = gpsSamples
-            .filter { (it.accuracyM ?: 10f) <= 30f }
-            .sortedBy { it.tSec }
         if (cleanGps.isNotEmpty()) {
             val gpsSpeed = DoubleArray(nSteps) { Double.NaN }
             val gpsAlt = DoubleArray(nSteps) { Double.NaN }
             for (g in cleanGps) {
                 val idx = ((g.tSec - tMin) / dtS).roundToInt().coerceIn(0, nSteps - 1)
-                g.speedMps?.let { gpsSpeed[idx] = it * 3.6 }
-                g.altitudeM?.let { gpsAlt[idx] = it }
+                g.speedMps?.takeIf { it.isFinite() }?.let { gpsSpeed[idx] = it * 3.6 }
+                g.altitudeM?.takeIf { it.isFinite() }?.let { gpsAlt[idx] = it }
             }
             if (gpsSpeed.any { !it.isNaN() }) {
                 interpolateLinearInPlace(gpsSpeed, maxGapSteps = maxOf(4, (5.0 / dtS).roundToInt()))
+                fillEdgesInPlace(gpsSpeed)
                 cols["gps_speed_kmh"] = gpsSpeed
             }
             if (gpsAlt.any { !it.isNaN() }) {
@@ -223,8 +263,9 @@ object SeriesMath {
         val rKm = 6371.0
         val dLat = (lat2 - lat1) * PI / 180.0
         val dLon = (lon2 - lon1) * PI / 180.0
-        val a = sin(dLat / 2) * sin(dLat / 2) +
+        val rawA = sin(dLat / 2) * sin(dLat / 2) +
             cos(lat1 * PI / 180.0) * cos(lat2 * PI / 180.0) * sin(dLon / 2) * sin(dLon / 2)
+        val a = rawA.coerceIn(0.0, 1.0)
         return 2.0 * rKm * atan2(sqrt(a), sqrt(1.0 - a))
     }
 

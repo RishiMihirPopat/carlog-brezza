@@ -54,6 +54,7 @@ class TripStateMachine:
         self._last_running_t: float | None = None
         self._last_commit_t: float = 0.0
         self._sample_buffer: list[tuple[float, str, float]] = []
+        self._ending_buffer: list[tuple[float, str, float]] = []
 
         # Pre-crank & cranking voltage tracking while ignition is on before RPM > 0
         self.resting_voltage_v: float | None = None
@@ -98,9 +99,12 @@ class TripStateMachine:
         engine_running = rpm is not None and rpm > 0.0
 
         # Track resting & cranking dip voltages prior to engine start
-        if self.state in {TripState.CONNECTED, TripState.WAITING} and not engine_running:
-            if batt_v is not None:
-                self._record_pre_start_voltage(t, batt_v)
+        if (
+            self.state in {TripState.CONNECTED, TripState.WAITING}
+            and not engine_running
+            and batt_v is not None
+        ):
+            self._record_pre_start_voltage(t, batt_v)
 
         if self.state == TripState.CONNECTED:
             if engine_running:
@@ -124,10 +128,11 @@ class TripStateMachine:
                 self._buffer_samples(t, samples)
                 return TripTransitionEvent(prev, self.state, self.current_trip_id)
 
-            # RPM == 0 or ECU silent -> enter 90 s grace window
+            # RPM == 0 or ECU silent -> enter 90 s grace window; hold samples in _ending_buffer
+            # so they are only committed if the engine restarts within the grace period.
             self.state = TripState.ENDING
             self._ending_since = t
-            self._buffer_samples(t, samples)
+            self._ending_buffer.extend((s.t, s.pid, s.value) for s in samples)
             return TripTransitionEvent(prev, self.state, self.current_trip_id)
 
         if self.state == TripState.ENDING:
@@ -136,14 +141,17 @@ class TripStateMachine:
                 self.state = TripState.IN_TRIP
                 self._ending_since = None
                 self._last_running_t = t
+                if self._ending_buffer:
+                    self._sample_buffer.extend(self._ending_buffer)
+                    self._ending_buffer.clear()
                 self._buffer_samples(t, samples)
                 return TripTransitionEvent(prev, self.state, self.current_trip_id)
 
-            self._buffer_samples(t, samples)
-            assert self._ending_since is not None
-            if (t - self._ending_since) >= self.end_grace_s:
+            self._ending_buffer.extend((s.t, s.pid, s.value) for s in samples)
+            ending_since = self._ending_since if self._ending_since is not None else t
+            if (t - ending_since) >= self.end_grace_s:
                 done_id = self.current_trip_id
-                end_t = self._last_running_t or self._ending_since
+                end_t = self._last_running_t or ending_since
                 self._finalize_active_trip(end_t, status="complete")
                 self.state = TripState.WAITING
                 return TripTransitionEvent(prev, self.state, done_id, finalized_status="complete")
@@ -196,11 +204,7 @@ class TripStateMachine:
         if self._on_trip_started is not None:
             ecu_start = self._on_trip_started(tid, t)
             if ecu_start is not None:
-                self.repo.conn.execute(
-                    "UPDATE trips SET ecu_dist_start_km = ? WHERE id = ?",
-                    (ecu_start, tid),
-                )
-                self.repo.conn.commit()
+                self.repo.set_trip_ecu_distance(tid, start_km=ecu_start)
 
         self._buffer_samples(t, initial_samples, force_commit=True)
 
@@ -222,6 +226,7 @@ class TripStateMachine:
         if self.current_trip_id is None:
             return
         tid = self.current_trip_id
+        self._ending_buffer.clear()
         self.flush()
         self.repo.finish_trip(tid, ended_at=utc_iso(end_t), status=status)
         self.current_trip_id = None

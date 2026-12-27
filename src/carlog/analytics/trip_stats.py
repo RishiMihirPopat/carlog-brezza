@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import numpy as np
 import pandas as pd
+
+from carlog.types import TripSummaryStats
 
 SPEED_BANDS: tuple[tuple[str, float, float], ...] = (
     ("0-40", 0.0, 40.0),
@@ -20,7 +20,7 @@ def compute_trip_summary(
     grid: pd.DataFrame,
     distance_factor: float = 1.0,
     dt_s: float = 0.25,
-) -> dict[str, Any]:
+) -> TripSummaryStats:
     """Compute core distance, duration, speed distribution, stops/km, and drive classification.
 
     Maths:
@@ -53,7 +53,17 @@ def compute_trip_summary(
         else pd.Series(np.where(speed > 0, 1500.0, 750.0), index=grid.index)
     )
 
-    times = grid.index.to_numpy(dtype=float)
+    # Trim trailing engine-off grace samples (rpm == 0 and stationary) so parking does not
+    # inflate duration_s or speed bands when recomputing historical trips.
+    active_mask = (rpm > 0.0) | (speed >= 1.0)
+    active_positions = np.flatnonzero(active_mask.to_numpy(dtype=bool))
+    if len(active_positions) > 0:
+        last_active_pos = int(active_positions[-1])
+        speed = speed.iloc[: last_active_pos + 1]
+        rpm = rpm.iloc[: last_active_pos + 1]
+        active_mask = active_mask.iloc[: last_active_pos + 1]
+
+    times = speed.index.to_numpy(dtype=float)
     duration_s = float(max(dt_s, times[-1] - times[0] + dt_s))
 
     raw_distance_km = float((speed.to_numpy() / 3600.0).sum() * dt_s)
@@ -79,12 +89,10 @@ def compute_trip_summary(
     # Speed bands (measured over active/running trip time)
     bands_s: dict[str, float] = {}
     for label, lo, hi in SPEED_BANDS:
-        if label == "0-40":
-            in_band = (speed >= lo) & (speed < hi)
-        elif hi == float("inf"):
-            in_band = speed >= lo
+        if hi == float("inf"):
+            in_band = active_mask & (speed >= lo)
         else:
-            in_band = (speed >= lo) & (speed < hi)
+            in_band = active_mask & (speed >= lo) & (speed < hi)
         bands_s[label] = round(float(in_band.sum() * dt_s), 1)
 
     total_band_s = max(1e-6, sum(bands_s.values()))
@@ -120,7 +128,7 @@ def compute_trip_summary(
 
 
 def _count_stops(speed_arr: np.ndarray, dt_s: float) -> int:
-    min_stop_steps = max(1, int(round(2.0 / dt_s)))
+    min_stop_steps = max(1, round(2.0 / dt_s))
     was_cruising = False
     stopped_steps = 0
     stops = 0

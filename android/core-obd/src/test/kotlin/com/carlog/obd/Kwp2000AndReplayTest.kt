@@ -260,4 +260,44 @@ class Kwp2000AndReplayTest {
             )
         ).isTrue()
     }
+
+    @Test
+    fun tripContinuationPolicyPlanMergesChainsLegsSkipsActiveAndRespectsModeAndWindow() {
+        val base = 1_765_880_000.0
+        val candidates = listOf(
+            TripMergeCandidate("leg1", "v1", base, base + 300.0, "complete", isGpsOnly = false),
+            TripMergeCandidate("leg2", "v1", base + 1800.0, base + 2100.0, "complete", isGpsOnly = false),
+            TripMergeCandidate("leg3", "v1", base + 3900.0, base + 4500.0, "interrupted", isGpsOnly = false),
+            // > 1 hour gap after leg3 -> starts new chain
+            TripMergeCandidate("far", "v1", base + 9000.0, base + 9300.0, "complete", isGpsOnly = false),
+            // Active trip breaks chain and must never be merged
+            TripMergeCandidate("activeMid", "v1", base + 9900.0, base + 10000.0, "active", isGpsOnly = false),
+            TripMergeCandidate("afterActive", "v1", base + 10200.0, base + 10500.0, "complete", isGpsOnly = false),
+            // Mode mismatch (GPS-only after OBD) splits; consecutive GPS-only trips merge
+            TripMergeCandidate("gps1", "v1", base + 11000.0, base + 11300.0, "complete", isGpsOnly = true),
+            TripMergeCandidate("gps2", "v1", base + 12000.0, base + 12300.0, "complete", isGpsOnly = true),
+            // Overlapping / same-epoch replay trips must never merge
+            TripMergeCandidate("overlapA", "v1", base + 20000.0, base + 20300.0, "complete", isGpsOnly = false),
+            TripMergeCandidate("overlapB", "v1", base + 20000.0, base + 20300.0, "complete", isGpsOnly = false),
+        )
+
+        val groups = TripContinuationPolicy.planMerges(candidates, continuationWindowSeconds = 3600.0)
+        assertThat(groups).containsExactly(
+            TripMergeGroup(
+                targetId = "leg1",
+                sourceIds = listOf("leg2", "leg3"),
+                mergedEndedAtSec = base + 4500.0,
+                mergedStatus = "interrupted",
+            ),
+            TripMergeGroup(
+                targetId = "gps1",
+                sourceIds = listOf("gps2"),
+                mergedEndedAtSec = base + 12300.0,
+                mergedStatus = "complete",
+            ),
+        ).inOrder()
+
+        // Disabled window returns no merge groups
+        assertThat(TripContinuationPolicy.planMerges(candidates, continuationWindowSeconds = 0.0)).isEmpty()
+    }
 }

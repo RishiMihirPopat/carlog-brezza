@@ -231,6 +231,77 @@ class Repository:
         )
         self._maybe_commit()
 
+    def get_trip_max_sample_time(self, trip_id: str) -> float | None:
+        row = self.conn.execute(
+            "SELECT MAX(t) AS max_t FROM samples WHERE trip_id = ?",
+            (trip_id,),
+        ).fetchone()
+        if row is None or row["max_t"] is None:
+            return None
+        return float(row["max_t"])
+
+    def merge_trips(
+        self,
+        target_trip_id: str,
+        source_trip_id: str,
+        *,
+        ended_at: str | None,
+        status: str,
+    ) -> None:
+        """Atomically merge `source_trip_id` into `target_trip_id` while respecting SQLite FKs."""
+        now = utc_iso()
+        with self.transaction():
+            src_row = self.conn.execute(
+                "SELECT ecu_dist_start_km, ecu_dist_end_km FROM trips WHERE id = ?",
+                (source_trip_id,),
+            ).fetchone()
+            src_ecu_start = src_row["ecu_dist_start_km"] if src_row is not None else None
+            src_ecu_end = src_row["ecu_dist_end_km"] if src_row is not None else None
+
+            self.conn.execute(
+                "UPDATE samples SET trip_id = ? WHERE trip_id = ?",
+                (target_trip_id, source_trip_id),
+            )
+
+            existing_metrics = {
+                str(r["metric"])
+                for r in self.conn.execute(
+                    "SELECT metric FROM health_snapshots WHERE trip_id = ?",
+                    (target_trip_id,),
+                ).fetchall()
+            }
+            src_snaps = self.conn.execute(
+                "SELECT id, metric FROM health_snapshots WHERE trip_id = ?",
+                (source_trip_id,),
+            ).fetchall()
+            for snap in src_snaps:
+                metric = str(snap["metric"])
+                if metric in {"resting_battery_v", "crank_min_v"} and metric not in existing_metrics:
+                    self.conn.execute(
+                        "UPDATE health_snapshots SET trip_id = ?, updated_at = ? WHERE id = ?",
+                        (target_trip_id, now, str(snap["id"])),
+                    )
+                    existing_metrics.add(metric)
+
+            # schema.sql has PRAGMA foreign_keys = ON without ON DELETE CASCADE
+            self.conn.execute("DELETE FROM health_snapshots WHERE trip_id = ?", (source_trip_id,))
+            self.conn.execute("DELETE FROM events WHERE trip_id = ?", (source_trip_id,))
+            self.conn.execute("DELETE FROM trip_stats WHERE trip_id = ?", (source_trip_id,))
+
+            self.conn.execute(
+                """
+                UPDATE trips
+                SET ended_at = ?,
+                    status = ?,
+                    ecu_dist_start_km = COALESCE(ecu_dist_start_km, ?),
+                    ecu_dist_end_km = COALESCE(?, ecu_dist_end_km),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (ended_at, status, src_ecu_start, src_ecu_end, now, target_trip_id),
+            )
+            self.conn.execute("DELETE FROM trips WHERE id = ?", (source_trip_id,))
+
     def finish_trip(
         self,
         trip_id: str,

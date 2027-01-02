@@ -160,7 +160,7 @@ fun SettingsScreen(
                     }
                 }
                 Text(
-                    text = "Stopping and restarting within this window continues the same trip.",
+                    text = "Stopping and restarting within this window continues the same trip. Recompute All Trips also combines past trips within this window.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted,
                 )

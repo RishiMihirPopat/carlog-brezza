@@ -340,7 +340,7 @@ class MainActivity : ComponentActivity() {
                                             fuelSettings = it.fuelSettings.copy(pricePerLitre = price),
                                         )
                                     }
-                                    viewModel.recomputeAll()
+                                    viewModel.recomputeAll(consolidate = false)
                                 },
                                 onStartStopManual = toggleObdRecorder,
                                 onPairCompanion = { launchCompanionDeviceAssociation(config.adapterName) },
@@ -354,7 +354,7 @@ class MainActivity : ComponentActivity() {
                                 onCreateSampleGpsTrip = {
                                     viewModel.createSampleGpsTrip { tid -> openTrip(tid) }
                                 },
-                                onRecomputeAll = viewModel::recomputeAll,
+                                onRecomputeAll = { viewModel.recomputeAll(consolidate = true) },
                             )
                         }
                     }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import math
 from typing import Any
 
 from carlog.analytics.behaviour import analyze_behaviour
@@ -21,7 +23,8 @@ from carlog.analytics.odometer import (
 from carlog.analytics.series import samples_to_grid
 from carlog.analytics.trip_stats import compute_trip_summary
 from carlog.config import AppConfig
-from carlog.storage.repository import Repository
+from carlog.recorder.trip import should_continue_trip
+from carlog.storage.repository import Repository, utc_iso
 from carlog.types import FullTripStats
 
 ALGO_VERSION = 2
@@ -165,8 +168,132 @@ def analyze_and_store_trip(
     return full_stats
 
 
-def recompute_all_trips(cfg: AppConfig, repo: Repository, vehicle_id: str) -> int:
+def _parse_iso_ts(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip()).timestamp()
+    except ValueError:
+        return None
+
+
+def consolidate_trips_by_window(cfg: AppConfig, repo: Repository, vehicle_id: str) -> list[str]:
+    """Merge past non-active trips separated by <= continuation_window_s and return merged target IDs."""
+    window_s = cfg.trip.continuation_window_s
+    if not math.isfinite(window_s) or window_s <= 0.0:
+        return []
+
+    trips_asc = list(reversed(repo.list_trips(vehicle_id)))
+    if len(trips_asc) < 2:
+        return []
+
+    entries: list[tuple[dict[str, Any], float, float]] = []
+    for tr in trips_asc:
+        started_s = _parse_iso_ts(tr.get("started_at"))
+        if started_s is None:
+            continue
+        ended_s = _parse_iso_ts(tr.get("ended_at"))
+        if ended_s is None:
+            ended_s = repo.get_trip_max_sample_time(str(tr["id"]))
+        if ended_s is None:
+            ended_s = started_s
+        entries.append((tr, started_s, ended_s))
+
+    entries.sort(key=lambda item: item[1])
+
+    groups: list[tuple[str, list[str], str | None, str]] = []
+    anchor_id: str | None = None
+    chain_end_s = 0.0
+    chain_ended_iso: str | None = None
+    chain_status = ""
+    sources: list[str] = []
+
+    def _flush() -> None:
+        nonlocal anchor_id, sources
+        if anchor_id is not None and sources:
+            groups.append((anchor_id, list(sources), chain_ended_iso, chain_status))
+        anchor_id = None
+        sources = []
+
+    for tr, started_s, ended_s in entries:
+        status = str(tr.get("status") or "")
+        if not math.isfinite(started_s) or not math.isfinite(ended_s) or status == "active":
+            _flush()
+            continue
+        tid = str(tr["id"])
+        raw_end = tr.get("ended_at")
+        end_iso = str(raw_end) if isinstance(raw_end, str) and raw_end.strip() else utc_iso(ended_s)
+        if anchor_id is None:
+            anchor_id = tid
+            chain_end_s = max(started_s, ended_s)
+            chain_ended_iso = end_iso if ended_s >= started_s else utc_iso(started_s)
+            chain_status = status
+        elif should_continue_trip(chain_end_s, started_s, window_s):
+            sources.append(tid)
+            if ended_s >= chain_end_s and ended_s >= started_s:
+                chain_end_s = ended_s
+                chain_ended_iso = end_iso
+            elif started_s >= chain_end_s:
+                chain_end_s = started_s
+                chain_ended_iso = utc_iso(started_s)
+            chain_status = status
+        else:
+            _flush()
+            anchor_id = tid
+            chain_end_s = max(started_s, ended_s)
+            chain_ended_iso = end_iso if ended_s >= started_s else utc_iso(started_s)
+            chain_status = status
+    _flush()
+
+    if not groups:
+        return []
+
+    merged_target_ids: list[str] = []
+    with repo.transaction():
+        for target_id, source_ids, merged_ended_at, merged_status in groups:
+            for source_id in source_ids:
+                repo.merge_trips(
+                    target_id,
+                    source_id,
+                    ended_at=merged_ended_at,
+                    status=merged_status,
+                )
+            merged_target_ids.append(target_id)
+    return merged_target_ids
+
+
+def recompute_all_trips(
+    cfg: AppConfig,
+    repo: Repository,
+    vehicle_id: str,
+    *,
+    consolidate: bool = True,
+) -> int:
     """Recompute analytics in chronological order across all stored trips in O(N)."""
+    merged_target_ids: list[str] = []
+    if consolidate and cfg.trip.continuation_window_s > 0.0:
+        merged_target_ids = consolidate_trips_by_window(cfg, repo, vehicle_id)
+
+    # Refresh newly merged trips with seed fuel coeffs first so distance_factor
+    # and fuel calibration windows include combined legs.
+    if merged_target_ids:
+        seed_coeffs = FuelCoefficients(
+            c_load=cfg.fuel.c_load_seed,
+            c_idle=cfg.fuel.c_idle_seed,
+            calibrated=False,
+            windows_used=0,
+        )
+        for tid in merged_target_ids:
+            analyze_and_store_trip(
+                tid,
+                cfg,
+                repo,
+                dist_factor=1.0,
+                coeffs=seed_coeffs,
+                prior_ratios=None,
+                prior_ratios_provided=True,
+            )
+
     trips_asc = list(reversed(repo.list_trips(vehicle_id)))
     if not trips_asc:
         return 0

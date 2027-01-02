@@ -103,6 +103,22 @@ enum class TripLifecycleState {
     ENDING,
 }
 
+data class TripMergeCandidate(
+    val id: String,
+    val vehicleId: String,
+    val startedAtSec: Double,
+    val endedAtSec: Double,
+    val status: String,
+    val isGpsOnly: Boolean = false,
+)
+
+data class TripMergeGroup(
+    val targetId: String,
+    val sourceIds: List<String>,
+    val mergedEndedAtSec: Double,
+    val mergedStatus: String,
+)
+
 /**
  * Policy deciding whether a newly started drive leg continues the previous trip
  * (e.g. stopping at 4:00 and restarting at 4:30 within a 1-hour continuation window).
@@ -122,6 +138,75 @@ object TripContinuationPolicy {
         if (previousWasGpsOnly != newIsGpsOnly) return false
         val gapSeconds = newStartedAtSec - previousEndedAtSec
         return gapSeconds >= 0.0 && gapSeconds <= continuationWindowSeconds
+    }
+
+    fun planMerges(
+        candidates: List<TripMergeCandidate>,
+        continuationWindowSeconds: Double = DEFAULT_CONTINUATION_WINDOW_SECONDS,
+    ): List<TripMergeGroup> {
+        if (!continuationWindowSeconds.isFinite() || continuationWindowSeconds <= 0.0) {
+            return emptyList()
+        }
+        val byVehicle = linkedMapOf<String, MutableList<TripMergeCandidate>>()
+        for (cand in candidates) {
+            byVehicle.getOrPut(cand.vehicleId) { mutableListOf() }.add(cand)
+        }
+        val groups = mutableListOf<TripMergeGroup>()
+        for (vehicleCandidates in byVehicle.values) {
+            val sorted = vehicleCandidates.sortedBy { it.startedAtSec }
+            var anchor: TripMergeCandidate? = null
+            var chainEndSec = 0.0
+            var chainStatus = ""
+            val sources = mutableListOf<String>()
+
+            fun flush() {
+                val target = anchor
+                if (target != null && sources.isNotEmpty()) {
+                    groups.add(
+                        TripMergeGroup(
+                            targetId = target.id,
+                            sourceIds = sources.toList(),
+                            mergedEndedAtSec = chainEndSec,
+                            mergedStatus = chainStatus,
+                        )
+                    )
+                }
+                anchor = null
+                sources.clear()
+            }
+
+            for (cand in sorted) {
+                if (!cand.startedAtSec.isFinite() || !cand.endedAtSec.isFinite() || cand.status == "active") {
+                    flush()
+                    continue
+                }
+                val currentAnchor = anchor
+                if (currentAnchor == null) {
+                    anchor = cand
+                    chainEndSec = maxOf(cand.startedAtSec, cand.endedAtSec)
+                    chainStatus = cand.status
+                } else if (
+                    shouldContinueTrip(
+                        previousEndedAtSec = chainEndSec,
+                        newStartedAtSec = cand.startedAtSec,
+                        continuationWindowSeconds = continuationWindowSeconds,
+                        previousWasGpsOnly = currentAnchor.isGpsOnly,
+                        newIsGpsOnly = cand.isGpsOnly,
+                    )
+                ) {
+                    sources.add(cand.id)
+                    chainEndSec = maxOf(chainEndSec, cand.endedAtSec, cand.startedAtSec)
+                    chainStatus = cand.status
+                } else {
+                    flush()
+                    anchor = cand
+                    chainEndSec = maxOf(cand.startedAtSec, cand.endedAtSec)
+                    chainStatus = cand.status
+                }
+            }
+            flush()
+        }
+        return groups
     }
 }
 

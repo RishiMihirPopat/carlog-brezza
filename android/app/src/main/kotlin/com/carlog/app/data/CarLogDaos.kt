@@ -39,6 +39,24 @@ interface CarLogDao {
     @Query("SELECT * FROM trips WHERE id = :tripId LIMIT 1")
     fun observeTrip(tripId: String): Flow<TripEntity?>
 
+    @Query("UPDATE samples SET tripId = :targetTripId WHERE tripId = :sourceTripId")
+    suspend fun reassignSamplesTrip(sourceTripId: String, targetTripId: String)
+
+    @Query("UPDATE gps_points SET tripId = :targetTripId WHERE tripId = :sourceTripId")
+    suspend fun reassignGpsPointsTrip(sourceTripId: String, targetTripId: String)
+
+    @Query("UPDATE imu_samples SET tripId = :targetTripId WHERE tripId = :sourceTripId")
+    suspend fun reassignImuSamplesTrip(sourceTripId: String, targetTripId: String)
+
+    @Query("UPDATE health_snapshots SET tripId = :targetTripId WHERE id = :snapshotId")
+    suspend fun reassignHealthSnapshotTrip(snapshotId: String, targetTripId: String)
+
+    @Query("UPDATE trips SET endedAt = :endedAt, status = :status, updatedAt = :updatedAt WHERE id = :tripId")
+    suspend fun updateTripBounds(tripId: String, endedAt: String?, status: String, updatedAt: String)
+
+    @Query("DELETE FROM trips WHERE id = :tripId")
+    suspend fun deleteTrip(tripId: String)
+
     // --- Telemetry Samples / GPS / IMU ---
     @Insert
     suspend fun insertSamples(rows: List<SampleEntity>)

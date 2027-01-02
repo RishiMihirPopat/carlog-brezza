@@ -13,10 +13,16 @@ import com.carlog.model.ImuSample
 import com.carlog.model.MaintenanceStatusItem
 import com.carlog.model.SamplePoint
 import com.carlog.obd.TripContinuationPolicy
+import com.carlog.obd.TripMergeCandidate
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.util.UUID
+
+data class RecomputeTripsResult(
+    val recomputedCount: Int,
+    val mergedTripsCount: Int = 0,
+)
 
 data class TripStartResult(
     val tripId: String,
@@ -369,11 +375,102 @@ class CarLogRepository(
         }
     }
 
-    suspend fun recomputeAllTrips(): Int {
-        val trips = dao.getTripsAsc().toMutableList()
-        if (trips.isEmpty()) return 0
+    private suspend fun consolidateTripsByContinuationWindow(windowS: Double): Pair<Int, List<String>> {
+        if (!windowS.isFinite() || windowS <= 0.0) return 0 to emptyList()
+        val tripsAsc = dao.getTripsAsc()
+        if (tripsAsc.size < 2) return 0 to emptyList()
 
+        val tripById = tripsAsc.associateBy { it.id }
+        val candidates = tripsAsc.mapNotNull { tr ->
+            val startedAtSec = parseIsoSecondsOrNull(tr.startedAt) ?: return@mapNotNull null
+            val endedAtSec = parseIsoSecondsOrNull(tr.endedAt)
+                ?: listOfNotNull(
+                    dao.getMaxSampleTimeForTrip(tr.id),
+                    dao.getMaxGpsTimeForTrip(tr.id),
+                ).maxOrNull()
+                ?: startedAtSec
+            val isGpsOnly = if (tr.fuelMethod != null) {
+                tr.fuelMethod == "gps_only_no_obd"
+            } else {
+                dao.getSampleCountForTrip(tr.id) == 0 && dao.getGpsCountForTrip(tr.id) > 0
+            }
+            TripMergeCandidate(
+                id = tr.id,
+                vehicleId = tr.vehicleId,
+                startedAtSec = startedAtSec,
+                endedAtSec = endedAtSec,
+                status = tr.status,
+                isGpsOnly = isGpsOnly,
+            )
+        }
+        val groups = TripContinuationPolicy.planMerges(candidates, windowS)
+        if (groups.isEmpty()) return 0 to emptyList()
+
+        database.withTransaction {
+            val now = nowIso()
+            for (group in groups) {
+                val targetMetrics = dao.getHealthForTrip(group.targetId).map { it.metric }.toMutableSet()
+                for (sourceId in group.sourceIds) {
+                    dao.reassignSamplesTrip(sourceId, group.targetId)
+                    dao.reassignGpsPointsTrip(sourceId, group.targetId)
+                    dao.reassignImuSamplesTrip(sourceId, group.targetId)
+                    val sourceSnaps = dao.getHealthForTrip(sourceId)
+                    for (snap in sourceSnaps) {
+                        if (snap.metric in setOf("resting_battery_v", "crank_min_v") && snap.metric !in targetMetrics) {
+                            dao.reassignHealthSnapshotTrip(snap.id, group.targetId)
+                            targetMetrics.add(snap.metric)
+                        }
+                    }
+                    dao.deleteTrip(sourceId)
+                }
+                val lastSource = tripById[group.sourceIds.last()]
+                val lastSourceEndIso = lastSource?.endedAt
+                val lastSourceEndSec = parseIsoSecondsOrNull(lastSourceEndIso)
+                val mergedEndedAtIso = if (
+                    lastSourceEndIso != null &&
+                    lastSourceEndSec != null &&
+                    kotlin.math.abs(lastSourceEndSec - group.mergedEndedAtSec) < 0.001
+                ) {
+                    lastSourceEndIso
+                } else {
+                    nowIso(group.mergedEndedAtSec)
+                }
+                dao.updateTripBounds(group.targetId, mergedEndedAtIso, group.mergedStatus, now)
+            }
+        }
+        return groups.sumOf { it.sourceIds.size } to groups.map { it.targetId }
+    }
+
+    suspend fun recomputeAllTrips(consolidateByWindow: Boolean = true): RecomputeTripsResult {
         val cfg = configStore.current()
+        val (mergedCount, mergedTargetIds) = if (consolidateByWindow) {
+            consolidateTripsByContinuationWindow(cfg.tripContinuationWindowSeconds)
+        } else {
+            0 to emptyList()
+        }
+
+        // Refresh newly merged trips with seed fuel coeffs first so calibration windows
+        // reflect combined distance, loadRpmHours, and runningHours.
+        if (mergedTargetIds.isNotEmpty()) {
+            val seedCoeffs = CalibratedFuelCoeffs(
+                cLoad = cfg.fuelSettings.cLoadSeed,
+                cIdle = cfg.fuelSettings.cIdleSeed,
+                calibrated = false,
+                windowsUsed = 0,
+            )
+            for (tid in mergedTargetIds) {
+                analyzeAndPersistTrip(
+                    tripId = tid,
+                    precomputedFuelCoeffs = seedCoeffs,
+                    precomputedPriorRatios = null,
+                    priorRatiosProvided = true,
+                )
+            }
+        }
+
+        val trips = dao.getTripsAsc().toMutableList()
+        if (trips.isEmpty()) return RecomputeTripsResult(recomputedCount = 0, mergedTripsCount = mergedCount)
+
         val fillupsAsc = dao.getFillupsAsc()
         val odoReadingsAsc = dao.getOdometerReadingsAsc()
         val statsMap = dao.getAllTripStats().associate { it.tripId to parseStats(it.statsJson) }
@@ -402,7 +499,7 @@ class CarLogRepository(
             }
             count++
         }
-        return count
+        return RecomputeTripsResult(recomputedCount = count, mergedTripsCount = mergedCount)
     }
 
     suspend fun getCalibratedFuelCoeffs(): CalibratedFuelCoeffs =
@@ -510,7 +607,7 @@ class CarLogRepository(
         }
         if (status == "confirmed") {
             merchant?.let { configStore.saveKnownFuelMerchant(it) }
-            recomputeAllTrips()
+            recomputeAllTrips(consolidateByWindow = false)
         }
         return entity
     }
@@ -519,12 +616,12 @@ class CarLogRepository(
         val existing = dao.getFillup(fillupId) ?: return
         dao.upsertFillup(existing.copy(fullTank = fullTank, status = "confirmed", updatedAt = nowIso()))
         existing.merchant?.let { configStore.saveKnownFuelMerchant(it) }
-        recomputeAllTrips()
+        recomputeAllTrips(consolidateByWindow = false)
     }
 
     suspend fun deleteFillup(fillupId: String) {
         dao.deleteFillup(fillupId)
-        recomputeAllTrips()
+        recomputeAllTrips(consolidateByWindow = false)
     }
 
     suspend fun logServiceCompleted(item: String, doneKm: Double?, intervalKm: Double? = null, intervalDays: Int? = null) {

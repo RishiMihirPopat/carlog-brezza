@@ -407,7 +407,7 @@ def cmd_fillup_add(
             source="manual",
             notes=notes,
         )
-        recompute_all_trips(cfg, repo, vid)
+        recompute_all_trips(cfg, repo, vid, consolidate=False)
         odo_msg = f", odo {odo_val:.1f} km ({odo_src})" if odo_val is not None else ""
         console.print(
             f"[green]Logged fill-up {fid[:8]}: {calc_litres:.2f} L @ {unit_price:.2f}/L "
@@ -467,7 +467,7 @@ def cmd_fillup_pending(
                     console.print(f"[yellow]Skipped {fid[:8]} (unrecognized input {raw!r}).[/yellow]")
 
         if changed:
-            recompute_all_trips(cfg, repo, vid)
+            recompute_all_trips(cfg, repo, vid, consolidate=False)
             console.print("[green]Confirmed fill-up(s) saved and trip fuel estimates recalibrated.[/green]")
 
 
@@ -510,7 +510,7 @@ def cmd_fillup_edit(
         if updated is None:
             console.print(f"[red]No fill-up matching {fillup_id!r}[/red]")
             raise typer.Exit(code=1)
-        recompute_all_trips(cfg, repo, vid)
+        recompute_all_trips(cfg, repo, vid, consolidate=False)
         console.print(f"[green]Updated fill-up {str(updated['id'])[:8]}.[/green]")
 
 
@@ -602,8 +602,14 @@ def cmd_recompute(
             return
 
         if all_trips:
+            before_count = len(repo.list_trips(vid))
             n = recompute_all_trips(cfg, repo, vid)
-            console.print(f"[green]Recomputed analytics for {n} trip(s).[/green]")
+            if before_count > n:
+                console.print(
+                    f"[green]Combined {before_count - n} trip(s) and recomputed analytics for {n} trip(s).[/green]"
+                )
+            else:
+                console.print(f"[green]Recomputed analytics for {n} trip(s).[/green]")
 
 
 if __name__ == "__main__":

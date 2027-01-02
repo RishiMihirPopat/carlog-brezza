@@ -509,10 +509,16 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
         app.configStore.update(transform)
     }
 
-    fun recomputeAll() {
+    fun recomputeAll(consolidate: Boolean = true) {
         viewModelScope.launch {
-            val n = repo.recomputeAllTrips()
-            _statusBanner.value = "Recomputed $n trip(s) with current thresholds"
+            val res = withContext(Dispatchers.Default) {
+                repo.recomputeAllTrips(consolidateByWindow = consolidate)
+            }
+            _statusBanner.value = if (res.mergedTripsCount > 0) {
+                "Combined ${res.mergedTripsCount} trip(s) and recomputed ${res.recomputedCount} trip(s)"
+            } else {
+                "Recomputed ${res.recomputedCount} trip(s) with current thresholds"
+            }
         }
     }
 

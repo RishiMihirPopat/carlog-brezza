@@ -38,6 +38,8 @@ data class TripCoreSummary(
     val terrainTag: String,
     val elevationGainM: Double,
     val elevationLossM: Double,
+    val legCount: Int = 1,
+    val pausedS: Double = 0.0,
 )
 
 @Serializable
@@ -152,5 +154,5 @@ data class FullTripStats(
     val virtualDyno: VirtualDynoSummary,
     val distanceCorrectionFactor: Double = 1.0,
     val routePreview: TripRoutePreview? = null,
-    val algoVersion: Int = 3,
+    val algoVersion: Int = 4,
 )

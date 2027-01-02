@@ -122,4 +122,35 @@ class LiveTelemetryAccumulatorTest {
         assertThat(snap.estimatedGear).isEqualTo(0)
         assertThat(snap.isCruiseActive).isFalse()
     }
+
+    @Test
+    fun seedTripTotalsPreservesPriorDistanceFuelAndDurationAcrossContinuation() {
+        val acc = LiveTelemetryAccumulator()
+        acc.seedTripTotals(priorDistanceKm = 12.5, priorFuelLitres = 0.75, priorDurationS = 900.0)
+
+        val first = acc.update(
+            samples = listOf(
+                SamplePoint(3000.0, "rpm", 2000.0),
+                SamplePoint(3000.0, "speed_kmh", 72.0),
+                SamplePoint(3000.0, "engine_load_pct", 40.0),
+            ),
+            nowSec = 3000.0,
+        )
+        assertThat(first.tripDistanceKm).isWithin(0.01).of(12.5)
+        assertThat(first.tripFuelLitres).isWithin(0.01).of(0.75)
+        assertThat(first.tripDurationS).isWithin(0.5).of(900.0)
+
+        val second = acc.update(
+            samples = listOf(
+                SamplePoint(3005.0, "rpm", 2000.0),
+                SamplePoint(3005.0, "speed_kmh", 72.0),
+                SamplePoint(3005.0, "engine_load_pct", 40.0),
+            ),
+            nowSec = 3005.0,
+        )
+        // 5 s at 72 km/h = 0.1 km added on top of seeded 12.5 km
+        assertThat(second.tripDistanceKm).isWithin(0.02).of(12.6)
+        assertThat(second.tripFuelLitres).isGreaterThan(0.75)
+        assertThat(second.tripDurationS).isWithin(0.5).of(905.0)
+    }
 }

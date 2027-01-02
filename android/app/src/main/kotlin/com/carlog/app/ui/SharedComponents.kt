@@ -140,24 +140,31 @@ fun ExpressiveCard(
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val baseMod = if (onClick != null) {
-        modifier
-            .fillMaxWidth()
-            .clip(ExpressiveCardShape)
-            .clickable(onClick = onClick)
+    if (onClick != null) {
+        Card(
+            onClick = onClick,
+            shape = ExpressiveCardShape,
+            colors = CardDefaults.cardColors(containerColor = containerColor),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(contentPadding),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = content,
+            )
+        }
     } else {
-        modifier.fillMaxWidth()
-    }
-    Card(
-        shape = ExpressiveCardShape,
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        modifier = baseMod,
-    ) {
-        Column(
-            modifier = Modifier.padding(contentPadding),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            content = content,
-        )
+        Card(
+            shape = ExpressiveCardShape,
+            colors = CardDefaults.cardColors(containerColor = containerColor),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(contentPadding),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = content,
+            )
+        }
     }
 }
 
@@ -552,6 +559,7 @@ fun DailyDistanceCapsuleChart(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    onSelectedClick: ((Int) -> Unit)? = null,
 ) {
     if (items.isEmpty()) return
     val maxVal = items.maxOf { it.value }.coerceAtLeast(1.0)
@@ -571,7 +579,13 @@ fun DailyDistanceCapsuleChart(
                     .weight(1f)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSelect(idx) }
+                    .clickable {
+                        if (selected && onSelectedClick != null) {
+                            onSelectedClick(idx)
+                        } else {
+                            onSelect(idx)
+                        }
+                    }
                     .padding(vertical = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Bottom,

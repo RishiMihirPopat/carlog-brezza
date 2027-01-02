@@ -53,6 +53,7 @@ fun SettingsScreen(
     recorderStatus: RecorderStatus,
     mapCacheSizeMb: Double,
     onToggleAutoConnect: (Boolean) -> Unit,
+    onSelectContinuationWindowSeconds: (Double) -> Unit,
     onToggleGpsLogging: (Boolean) -> Unit,
     onSelectMapTileMode: (String) -> Unit,
     onClearMapCache: () -> Unit,
@@ -130,6 +131,39 @@ fun SettingsScreen(
                         colors = switchColors,
                     )
                 }
+                Text("Combine stops within", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                val continuationChoices = listOf(
+                    0.0 to "Off",
+                    1800.0 to "30 min",
+                    3600.0 to "60 min",
+                    5400.0 to "90 min",
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((seconds, label) in continuationChoices) {
+                        val selected = kotlin.math.abs(config.tripContinuationWindowSeconds - seconds) < 1.0
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (selected) AccentLavender else BgSlot)
+                                .clickable { onSelectContinuationWindowSeconds(seconds) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selected) OnAccentLavender else TextMuted,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Stopping and restarting within this window continues the same trip.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted,
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PrimaryPillButton(
                         text = stringResource(
@@ -338,6 +372,7 @@ private fun SettingsScreenPreview() {
             recorderStatus = RecorderStatus(),
             mapCacheSizeMb = 4.2,
             onToggleAutoConnect = {},
+            onSelectContinuationWindowSeconds = {},
             onToggleGpsLogging = {},
             onSelectMapTileMode = {},
             onClearMapCache = {},

@@ -219,20 +219,31 @@ class DriveSessionForegroundService : Service() {
         }
 
         val startSec = System.currentTimeMillis() / 1000.0
-        val tripId = repo.startTrip(startSec, restingBatteryV = null, crankMinV = null)
+        val startRes = repo.startOrContinueTrip(
+            startedAtSec = startSec,
+            restingBatteryV = null,
+            crankMinV = null,
+            isGpsOnly = true,
+        )
+        val tripId = startRes.tripId
+        val priorDurationS = startRes.priorDurationS
         sensorCollector.start(enableGps = true)
         var lastFlushMs = System.currentTimeMillis()
-        var loggedPoints = 0
-        var distKm = 0.0
+        var loggedPoints = startRes.priorGpsPoints
+        var distKm = startRes.priorDistanceKm
         var prevLat: Double? = null
         var prevLon: Double? = null
 
         updateStatus(
             mode = RecordingMode.GPS_ONLY,
             state = TripLifecycleState.IN_TRIP,
-            text = "GPS Drive (${tripId.take(6)}) · acquiring fix...",
+            text = if (startRes.resumed) {
+                "Continuing GPS Drive (${tripId.take(6)})..."
+            } else {
+                "GPS Drive (${tripId.take(6)}) · acquiring fix..."
+            },
             tripId = tripId,
-            samples = 0,
+            samples = loggedPoints,
             gpsFix = sensorCollector.gpsStatus.value,
         )
 
@@ -267,7 +278,7 @@ class DriveSessionForegroundService : Service() {
                     lastFlushMs = nowMs
                 }
 
-                val elapsed = (nowSec - startSec).coerceAtLeast(0.0)
+                val elapsed = priorDurationS + (nowSec - startSec).coerceAtLeast(0.0)
                 val spdKmh = fix.speedKmh ?: 0.0
                 _liveTelemetry.value = LiveTelemetrySnapshot(
                     updatedAtSec = nowSec,
@@ -336,14 +347,32 @@ class DriveSessionForegroundService : Service() {
         val sm = TripLifecycleMachine(
             endGraceSeconds = cfg.endGraceSeconds,
             onTripStarted = { startedAtSec, restingV, crankV ->
-                val tid = repo.startTrip(startedAtSec, restingV, crankV)
+                val startRes = repo.startOrContinueTrip(
+                    startedAtSec = startedAtSec,
+                    restingBatteryV = restingV,
+                    crankMinV = crankV,
+                    isGpsOnly = false,
+                )
+                val tid = startRes.tripId
                 activeTripId = tid
-                liveAcc.resetTrip()
+                if (startRes.resumed) {
+                    liveAcc.seedTripTotals(
+                        priorDistanceKm = startRes.priorDistanceKm,
+                        priorFuelLitres = startRes.priorFuelLitres,
+                        priorDurationS = startRes.priorDurationS,
+                    )
+                } else {
+                    liveAcc.resetTrip()
+                }
                 sensorCollector.start(enableGps = cfg.gpsLoggingEnabled)
                 updateStatus(
                     mode = RecordingMode.OBD_AND_GPS,
                     state = TripLifecycleState.IN_TRIP,
-                    text = "Recording trip (${tid.take(6)})",
+                    text = if (startRes.resumed) {
+                        "Continuing trip (${tid.take(6)})"
+                    } else {
+                        "Recording trip (${tid.take(6)})"
+                    },
                     tripId = tid,
                     samples = totalSamples,
                     gpsFix = sensorCollector.gpsStatus.value,

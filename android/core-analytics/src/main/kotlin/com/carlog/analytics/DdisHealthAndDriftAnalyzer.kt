@@ -55,6 +55,7 @@ object DdisHealthAndDriftAnalyzer {
         if (n == 0) return DdisEngineSnapshot(restingBatteryV = preCrankRestingV, crankMinV = preCrankMinV) to emptyList()
 
         val dtS = grid.dtS
+        val activeMask = grid.activeMask
         val cfg = brezzaCfg.health
         val rpm = grid.colOrZeros("rpm")
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
@@ -78,31 +79,33 @@ object DdisHealthAndDriftAnalyzer {
         var chargingV: Double? = null
         var crankMin = preCrankMinV
         if (voltSeries != null) {
-            val runningV = (0 until n).filter { rpm[it] > 700.0 }.map { voltSeries[it] }
+            val runningV = (0 until n).filter { activeMask[it] && rpm[it] > 700.0 }.map { voltSeries[it] }
             // Brezza uses a smart-charging alternator (14.2-14.7 V during recovery/overrun,
             // ~12.3-12.8 V float once charged); use p90 so float mode doesn't trigger false alerts
             // while dead (< 13.0 V) or overcharging (> 14.7 V) alternators still alert reliably.
             if (runningV.size >= 4) chargingV = round2(SeriesMath.percentile(runningV, 0.90))
             if (crankMin == null) {
                 val headSteps = minOf(n, maxOf(1, (5.0 / dtS).toInt()))
-                val minHead = (0 until headSteps).minOf { voltSeries[it] }
-                if (minHead < 11.2) crankMin = round2(minHead)
+                val minHead = (0 until headSteps).filter { activeMask[it] }.minOfOrNull { voltSeries[it] }
+                if (minHead != null && minHead < 11.2) crankMin = round2(minHead)
             }
         }
         var busOffset: Double? = null
         if (battV != null && ecuV != null) {
-            val diffs = (0 until n).filter { rpm[it] > 700.0 }.map { ecuV[it] - battV[it] }
+            val diffs = (0 until n).filter { activeMask[it] && rpm[it] > 700.0 }.map { ecuV[it] - battV[it] }
             if (diffs.size >= 4) busOffset = round2(SeriesMath.median(diffs))
         }
 
-        // 2. Cooling & Thermostat warm-up time to 80 C (only on cold starts <= 40 C)
+        // 2. Cooling & Thermostat warm-up time to 80 C (only on cold starts <= 40 C, within first continuous leg)
         var maxCoolant: Double? = null
         var warmupS: Double? = null
         if (coolant != null) {
-            maxCoolant = round1(coolant.max())
-            if (coolant.first() <= 40.0) {
-                val hitIdx = coolant.indexOfFirst { it >= cfg.warmupTargetC }
-                if (hitIdx >= 0) warmupS = round1(grid.t[hitIdx] - grid.t.first())
+            val activeCoolantMax = (0 until n).filter { activeMask[it] }.maxOfOrNull { coolant[it] }
+            if (activeCoolantMax != null) maxCoolant = round1(activeCoolantMax)
+            val firstLegEnd = (0 until n).firstOrNull { !activeMask[it] } ?: n
+            if (firstLegEnd > 0 && coolant[0] <= 40.0) {
+                val hitIdx = (0 until firstLegEnd).firstOrNull { coolant[it] >= cfg.warmupTargetC }
+                if (hitIdx != null) warmupS = round1(grid.t[hitIdx] - grid.t.first())
             }
         }
 
@@ -113,6 +116,7 @@ object DdisHealthAndDriftAnalyzer {
             val vdM3 = brezzaCfg.engineCc / 1_000_000.0
             val closedRatios = mutableListOf<Double>()
             for (i in 0 until n) {
+                if (!activeMask[i]) continue
                 if (rpm[i] >= 700.0 && egrCmd[i] < 3.5) {
                     val pPa = (map?.get(i) ?: 98.0) * 1000.0
                     val tK = (iat?.get(i) ?: 28.0) + 273.15
@@ -128,6 +132,7 @@ object DdisHealthAndDriftAnalyzer {
             val flowRatios = mutableListOf<Double>()
             val actualPcts = mutableListOf<Double>()
             for (i in 0 until n) {
+                if (!activeMask[i]) continue
                 if (rpm[i] in 700.0..2200.0 && egrCmd[i] >= 25.0) {
                     val pPa = (map?.get(i) ?: 98.0) * 1000.0
                     val tK = (iat?.get(i) ?: 28.0) + 273.15
@@ -151,22 +156,23 @@ object DdisHealthAndDriftAnalyzer {
         var spoolTimeS: Double? = null
         if (map != null) {
             val boostArr = DoubleArray(n) { i -> map[i] - (baro?.get(i) ?: 97.0) }
-            maxBoost = round1(boostArr.max())
+            val activeMaxBoost = (0 until n).filter { activeMask[it] }.maxOfOrNull { boostArr[it] }
+            if (activeMaxBoost != null) maxBoost = round1(activeMaxBoost)
             val loadBoost = (0 until n)
-                .filter { rpm[it] in 1800.0..2600.0 && load[it] >= 65.0 }
+                .filter { activeMask[it] && rpm[it] in 1800.0..2600.0 && load[it] >= 65.0 }
                 .map { boostArr[it] }
             if (loadBoost.size >= 4) boostAtLoad = round1(SeriesMath.median(loadBoost))
 
             // Overboost check (> 140 kPa gauge for >= 1.0 s)
-            val overboostMask = BooleanArray(n) { boostArr[it] > 140.0 }
+            val overboostMask = BooleanArray(n) { activeMask[it] && boostArr[it] > 140.0 }
             for ((t0, t1) in SeriesMath.contiguousRuns(overboostMask, grid.t, 1.0, dtS)) {
                 var localPeakBoost = Double.NEGATIVE_INFINITY
                 for (i in 0 until n) {
-                    if (grid.t[i] >= t0 && grid.t[i] < t1 && boostArr[i] > localPeakBoost) {
+                    if (activeMask[i] && grid.t[i] >= t0 && grid.t[i] < t1 && boostArr[i] > localPeakBoost) {
                         localPeakBoost = boostArr[i]
                     }
                 }
-                val eventPeak = round1(if (localPeakBoost.isFinite()) localPeakBoost else maxBoost)
+                val eventPeak = round1(if (localPeakBoost.isFinite()) localPeakBoost else (maxBoost ?: 0.0))
                 events.add(
                     DrivingEventRecord(
                         "turbo_overboost", round2(t0), round2(t1), eventPeak,
@@ -179,6 +185,10 @@ object DdisHealthAndDriftAnalyzer {
             val spools = mutableListOf<Double>()
             var stepStartT: Double? = null
             for (i in 0 until n) {
+                if (!activeMask[i]) {
+                    stepStartT = null
+                    continue
+                }
                 val highDemand = load[i] >= 75.0 || (normPedal.isNotEmpty() && normPedal[i] >= 55.0)
                 val inGear = gears.isEmpty() || gears[i] >= 2
                 if (stepStartT == null) {
@@ -200,7 +210,7 @@ object DdisHealthAndDriftAnalyzer {
 
         // 5. Common-Rail Pressure (0123): warm-idle ripple (bar) & high-load bar attainment
         val warmIdleIndices = (0 until n).filter { i ->
-            (coolant == null || coolant[i] >= 75.0) && speed[i] < 1.0 && rpm[i] in 650.0..1000.0
+            activeMask[i] && (coolant == null || coolant[i] >= 75.0) && speed[i] < 1.0 && rpm[i] in 650.0..1000.0
         }
         val minIdleSteps = maxOf(8, (8.0 / dtS).toInt())
 
@@ -211,7 +221,7 @@ object DdisHealthAndDriftAnalyzer {
                 val idleBars = warmIdleIndices.map { railKpa[it] / 100.0 }
                 warmIdleRailStdBar = round2(SeriesMath.stdDev(idleBars))
             }
-            val loadedBars = (0 until n).filter { load[it] >= 75.0 }.map { railKpa[it] / 100.0 }
+            val loadedBars = (0 until n).filter { activeMask[it] && load[it] >= 75.0 }.map { railKpa[it] / 100.0 }
             if (loadedBars.size >= 4) {
                 peakRailBar = round1(SeriesMath.percentile(loadedBars, 0.95))
             }
@@ -232,7 +242,7 @@ object DdisHealthAndDriftAnalyzer {
         var pedalErrMax: Double? = null
         if (pedalD != null && pedalE != null) {
             // Only compare near moments where both tracks were freshly sampled
-            val errs = (0 until n).filter { speed[it] < 2.0 }.map { abs(pedalD[it] - 2.0 * pedalE[it]) }
+            val errs = (0 until n).filter { activeMask[it] && speed[it] < 2.0 }.map { abs(pedalD[it] - 2.0 * pedalE[it]) }
             if (errs.isNotEmpty()) pedalErrMax = round2(SeriesMath.percentile(errs, 0.90))
         }
 

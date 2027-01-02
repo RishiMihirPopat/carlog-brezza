@@ -104,6 +104,28 @@ enum class TripLifecycleState {
 }
 
 /**
+ * Policy deciding whether a newly started drive leg continues the previous trip
+ * (e.g. stopping at 4:00 and restarting at 4:30 within a 1-hour continuation window).
+ */
+object TripContinuationPolicy {
+    const val DEFAULT_CONTINUATION_WINDOW_SECONDS: Double = 3600.0
+
+    fun shouldContinueTrip(
+        previousEndedAtSec: Double,
+        newStartedAtSec: Double,
+        continuationWindowSeconds: Double = DEFAULT_CONTINUATION_WINDOW_SECONDS,
+        previousWasGpsOnly: Boolean = false,
+        newIsGpsOnly: Boolean = false,
+    ): Boolean {
+        if (!continuationWindowSeconds.isFinite() || continuationWindowSeconds <= 0.0) return false
+        if (!previousEndedAtSec.isFinite() || !newStartedAtSec.isFinite()) return false
+        if (previousWasGpsOnly != newIsGpsOnly) return false
+        val gapSeconds = newStartedAtSec - previousEndedAtSec
+        return gapSeconds >= 0.0 && gapSeconds <= continuationWindowSeconds
+    }
+}
+
+/**
  * Pure JVM TripStateMachine managing pre-crank voltage capture, RPM > 0 trip start,
  * 90 s engine-off grace window, and adapter disconnect handling.
  */

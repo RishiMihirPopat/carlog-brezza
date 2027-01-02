@@ -178,7 +178,8 @@ class RecorderDaemon:
                         self.repo.set_trip_ecu_distance(trip_id, end_km=ecu_end)
                 except TransportError as exc:
                     logger.debug("Post-trip ECU distance poll skipped: %s", exc)
-            completed_trips.append(trip_id)
+            if trip_id not in completed_trips:
+                completed_trips.append(trip_id)
             self._on_status(f"Trip {trip_id[:8]} finalized ({status})")
             self._run_trip_complete_safely(trip_id)
 
@@ -187,6 +188,7 @@ class RecorderDaemon:
             vehicle_id=self.vehicle_id,
             end_grace_s=self.cfg.trip.end_grace_s,
             commit_interval_s=self.cfg.storage.commit_interval_s,
+            continuation_window_s=self.cfg.trip.continuation_window_s,
             on_trip_started=_handle_trip_started,
             on_trip_finalized=_handle_trip_finalized,
         )

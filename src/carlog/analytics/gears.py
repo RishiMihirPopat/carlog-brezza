@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from carlog.analytics.series import get_active_mask
 from carlog.config import BehaviourConfig
 
 # Physical prior ratios (km/h per 1000 RPM) for a 5-speed manual 1.3 DDiS on 215/60 R16 tyres
@@ -107,6 +108,8 @@ def estimate_gears(
             "lugging_by_gear_s": {},
         }
 
+    active_leg = get_active_mask(grid)
+    prev_active = np.concatenate(([False], active_leg[:-1]))
     speed = grid["speed_kmh"].fillna(0.0).to_numpy(dtype=float)
     rpm = grid["rpm"].fillna(0.0).to_numpy(dtype=float)
     load = (
@@ -116,10 +119,10 @@ def estimate_gears(
     )
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.where(rpm >= 600.0, speed / (rpm / 1000.0), 0.0)
+        ratio = np.where(active_leg & (rpm >= 600.0), speed / (rpm / 1000.0), 0.0)
 
-    dr = np.abs(np.diff(ratio, prepend=ratio[0]))
-    stable_mask = (speed >= 6.0) & (rpm >= 900.0) & (dr <= 1.5) & (ratio >= 5.0) & (ratio <= 55.0)
+    dr = np.where(active_leg & prev_active, np.abs(np.diff(ratio, prepend=ratio[0])), 0.0)
+    stable_mask = active_leg & (speed >= 6.0) & (rpm >= 900.0) & (dr <= 1.5) & (ratio >= 5.0) & (ratio <= 55.0)
 
     seeds = prior_ratios if prior_ratios and len(prior_ratios) == n_gears else BREZZA_SEED_RATIOS
     learned = learn_gear_ratios(ratio[stable_mask], n_gears=n_gears, prior_ratios=seeds)
@@ -127,7 +130,7 @@ def estimate_gears(
 
     # Assign each step to gear 1..5 if within +-18% of centroid while moving; else 0 (neutral/clutch)
     gears = np.zeros(len(speed), dtype=int)
-    engaged_candidates = (speed >= 4.0) & (rpm >= 750.0) & (ratio >= 4.5) & (dr <= 2.0)
+    engaged_candidates = active_leg & (speed >= 4.0) & (rpm >= 750.0) & (ratio >= 4.5) & (dr <= 2.0)
     if np.any(engaged_candidates):
         cand_ratios = ratio[engaged_candidates]
         dists = np.abs(cand_ratios[:, None] - centroids[None, :])
@@ -145,7 +148,7 @@ def estimate_gears(
 
     # Time in each gear
     time_in_gear_s: dict[str, float] = {str(g): round(float((gears == g).sum() * dt_s), 1) for g in range(1, n_gears + 1)}
-    neutral_moving_s = round(float(((gears == 0) & (speed >= 4.0)).sum() * dt_s), 1)
+    neutral_moving_s = round(float((active_leg & (gears == 0) & (speed >= 4.0)).sum() * dt_s), 1)
     total_engaged_s = sum(time_in_gear_s.values())
     time_in_gear_pct = {
         g: round((sec * 100.0 / total_engaged_s), 1) if total_engaged_s > 0 else 0.0
@@ -183,7 +186,7 @@ def estimate_gears(
     avg_upshift = round(float(np.mean(all_upshift_rpms)), 0) if all_upshift_rpms else None
 
     # Lugging time per gear
-    lug_mask = (speed >= 8.0) & (rpm > 400.0) & (rpm < behaviour_cfg.lug_rpm) & (load > behaviour_cfg.lug_load_pct)
+    lug_mask = active_leg & (speed >= 8.0) & (rpm > 400.0) & (rpm < behaviour_cfg.lug_rpm) & (load > behaviour_cfg.lug_load_pct)
     lugging_by_gear_s = {
         str(g): round(float(((gears == g) & lug_mask).sum() * dt_s), 1)
         for g in range(1, n_gears + 1)

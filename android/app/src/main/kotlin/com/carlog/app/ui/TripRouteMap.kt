@@ -62,6 +62,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.carlog.analytics.SeriesMath
 import com.carlog.app.ui.theme.AccentAqua
 import com.carlog.app.ui.theme.AccentLavender
 import com.carlog.app.ui.theme.BgCanvas
@@ -525,18 +526,29 @@ private fun OsmdroidRouteMapView(
                     )
                 )
 
-                // Group consecutive points by color bucket for high-FPS rendering
+                // Group consecutive points by color bucket for high-FPS rendering,
+                // breaking segments across parked leg jumps (> 30 s and > 150 m).
                 val pts = trace.points
                 var segStart = 0
                 while (segStart < pts.lastIndex) {
+                    val gapAtStart = (pts[segStart + 1].tSec - pts[segStart].tSec) > 30.0 &&
+                        SeriesMath.haversineKm(pts[segStart].lat, pts[segStart].lon, pts[segStart + 1].lat, pts[segStart + 1].lon) > 0.15
+                    if (gapAtStart) {
+                        segStart++
+                        continue
+                    }
                     val c = routePointColor(pts[segStart], metric)
                     val geoChunk = ArrayList<GeoPoint>()
                     geoChunk.add(GeoPoint(pts[segStart].lat, pts[segStart].lon))
                     var segEnd = segStart + 1
                     while (segEnd < pts.size) {
                         geoChunk.add(GeoPoint(pts[segEnd].lat, pts[segEnd].lon))
-                        if (segEnd < pts.lastIndex && routePointColor(pts[segEnd], metric) != c) {
-                            break
+                        if (segEnd < pts.lastIndex) {
+                            val nextGap = (pts[segEnd + 1].tSec - pts[segEnd].tSec) > 30.0 &&
+                                SeriesMath.haversineKm(pts[segEnd].lat, pts[segEnd].lon, pts[segEnd + 1].lat, pts[segEnd + 1].lon) > 0.15
+                            if (nextGap || routePointColor(pts[segEnd], metric) != c) {
+                                break
+                            }
                         }
                         segEnd++
                     }
@@ -699,11 +711,14 @@ fun OfflineVectorRouteCanvas(
         val pts = trace.points
         if (pts.size < 2) return@Canvas
 
-        // Soft outer glow pass
+        // Soft outer glow pass (lift pen across parked leg jumps > 30 s and > 150 m)
         val glowPath = Path()
         pts.forEachIndexed { idx, p ->
             val o = project(p.lat, p.lon, size.width, size.height)
-            if (idx == 0) glowPath.moveTo(o.x, o.y) else glowPath.lineTo(o.x, o.y)
+            val isGap = idx > 0 &&
+                (p.tSec - pts[idx - 1].tSec) > 30.0 &&
+                SeriesMath.haversineKm(pts[idx - 1].lat, pts[idx - 1].lon, p.lat, p.lon) > 0.15
+            if (idx == 0 || isGap) glowPath.moveTo(o.x, o.y) else glowPath.lineTo(o.x, o.y)
         }
         drawPath(
             path = glowPath,
@@ -713,6 +728,9 @@ fun OfflineVectorRouteCanvas(
 
         // Color-coded route segments
         for (i in 0 until pts.lastIndex) {
+            val isGap = (pts[i + 1].tSec - pts[i].tSec) > 30.0 &&
+                SeriesMath.haversineKm(pts[i].lat, pts[i].lon, pts[i + 1].lat, pts[i + 1].lon) > 0.15
+            if (isGap) continue
             val a = project(pts[i].lat, pts[i].lon, size.width, size.height)
             val b = project(pts[i + 1].lat, pts[i + 1].lon, size.width, size.height)
             drawLine(

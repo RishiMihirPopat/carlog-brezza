@@ -48,10 +48,16 @@ import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
 
+data class TripListMeta(
+    val legCount: Int = 1,
+    val pausedS: Double = 0.0,
+)
+
 data class HomeUiState(
     val latestTrip: TripEntity? = null,
     val latestStats: FullTripStats? = null,
     val recentTrips: List<TripEntity> = emptyList(),
+    val tripMetaById: Map<String, TripListMeta> = emptyMap(),
     val mileageSparkline: List<Double> = emptyList(),
     val dailyBars: List<CapsuleBarItem> = emptyList(),
     val avgMileageKmPerL: Double? = null,
@@ -94,6 +100,7 @@ data class TripDetailUiState(
     val events: List<EventEntity> = emptyList(),
     val routeTrace: TripRouteTrace? = null,
     val routeLoading: Boolean = true,
+    val statsLoading: Boolean = true,
 )
 
 class CarLogViewModel(application: Application) : AndroidViewModel(application) {
@@ -311,7 +318,14 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
     ) { tripsDesc, allStatsRows, mileage, health ->
         val latest = tripsDesc.firstOrNull()
         val statsById = allStatsRows.associateBy { it.tripId }
-        val latestStats = latest?.let { repo.parseStats(statsById[it.id]?.statsJson) }
+        val parsedStatsById = allStatsRows.associate { it.tripId to repo.parseStats(it.statsJson) }
+        val latestStats = latest?.let { parsedStatsById[it.id] }
+        val tripMetaById = parsedStatsById.mapValues { (_, st) ->
+            TripListMeta(
+                legCount = st?.trip?.legCount ?: 1,
+                pausedS = st?.trip?.pausedS ?: 0.0,
+            )
+        }
 
         val sparkline = tripsDesc
             .asReversed()
@@ -327,7 +341,7 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             .take(7)
             .asReversed()
             .mapIndexed { idx, tr ->
-                val dayLabel = tr.startedAt.substring(8, 10).takeIf { tr.startedAt.length >= 10 } ?: "T${idx + 1}"
+                val dayLabel = if (tr.startedAt.length >= 10) tr.startedAt.substring(8, 10) else "T${idx + 1}"
                 val dist = (tr.distanceKm ?: 0.0).coerceAtLeast(0.1)
                 val kml = if (tr.fuelMethod != "gps_only_no_obd" && (tr.fuelLEst ?: 0.0) >= 0.02) {
                     fmt("%.1f km/L", dist / tr.fuelLEst!!)
@@ -352,6 +366,7 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             latestTrip = latest,
             latestStats = latestStats,
             recentTrips = tripsDesc,
+            tripMetaById = tripMetaById,
             mileageSparkline = sparkline,
             dailyBars = dailyBars,
             avgMileageKmPerL = mileage.trueKmPerL ?: mileage.estOverallKmPerL,
@@ -382,7 +397,44 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeTripDetail(tripId: String): Flow<TripDetailUiState> {
-        val routeFlow = dao.observeTrip(tripId)
+        val tripFlow = observeTrip(tripId)
+        val persistedStatsFlow = observeTripStats(tripId)
+        val eventsFlow = observeTripEvents(tripId)
+
+        val fallbackFlow = combine(tripFlow, persistedStatsFlow) { trip, stats ->
+            Triple(trip?.id, trip?.updatedAt, stats != null)
+        }.distinctUntilChanged()
+            .flatMapLatest { (tid, _, hasPersistedStats) ->
+                flow {
+                    if (tid == null) {
+                        emit(null as FullTripStats? to (emptyList<EventEntity>() to false))
+                        return@flow
+                    }
+                    if (hasPersistedStats) {
+                        emit(null as FullTripStats? to (emptyList<EventEntity>() to false))
+                        return@flow
+                    }
+                    emit(null as FullTripStats? to (emptyList<EventEntity>() to true))
+                    val computed = runCatching { repo.ensureTripAnalyzed(tid) }.getOrNull()
+                    val previewEvents = computed?.events?.mapIndexed { idx, ev ->
+                        EventEntity(
+                            id = "preview_${tid}_$idx",
+                            tripId = tid,
+                            tStart = ev.tStart,
+                            tEnd = ev.tEnd,
+                            type = ev.type,
+                            severity = ev.severity,
+                            detailsJson = "{}",
+                            createdAt = "",
+                            updatedAt = "",
+                        )
+                    }.orEmpty()
+                    emit(computed?.stats to (previewEvents to false))
+                }
+            }
+            .flowOn(Dispatchers.IO)
+
+        val routeFlow = tripFlow
             .map { it?.updatedAt }
             .distinctUntilChanged()
             .flatMapLatest {
@@ -396,17 +448,22 @@ class CarLogViewModel(application: Application) : AndroidViewModel(application) 
             .flowOn(Dispatchers.Default)
 
         return combine(
-            observeTrip(tripId),
-            observeTripStats(tripId),
-            observeTripEvents(tripId),
+            tripFlow,
+            persistedStatsFlow,
+            eventsFlow,
+            fallbackFlow,
             routeFlow,
-        ) { trip, stats, events, (trace, loading) ->
+        ) { trip, persistedStats, persistedEvents, (fallbackStats, fallbackEventsAndLoading), (trace, routeLoading) ->
+            val (fallbackEvents, statsLoading) = fallbackEventsAndLoading
+            val activeStats = persistedStats ?: fallbackStats
+            val activeEvents = if (persistedEvents.isNotEmpty()) persistedEvents else fallbackEvents
             TripDetailUiState(
                 trip = trip,
-                stats = stats,
-                events = events,
+                stats = activeStats,
+                events = activeEvents,
                 routeTrace = trace,
-                routeLoading = loading,
+                routeLoading = routeLoading,
+                statsLoading = if (activeStats != null) false else statsLoading,
             )
         }.flowOn(Dispatchers.Default)
     }

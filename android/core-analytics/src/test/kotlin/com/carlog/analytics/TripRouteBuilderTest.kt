@@ -60,7 +60,7 @@ class TripRouteBuilderTest {
         assertThat(preview).isNotNull()
         assertThat(preview!!.pointCount).isEqualTo(60)
         assertThat(preview.points.size).isAtMost(80)
-        assertThat(result.stats.algoVersion).isEqualTo(3)
+        assertThat(result.stats.algoVersion).isEqualTo(4)
     }
 
     @Test
@@ -147,5 +147,46 @@ class TripRouteBuilderTest {
         assertThat(result.routeTrace.hasObdTelemetry).isFalse()
         assertThat(result.routeTrace.points.first().rpm).isNull()
         assertThat(result.routeTrace.points.first().instantKmPerL).isNull()
+    }
+
+    @Test
+    fun routeTraceDoesNotAddParkedGapJumpToCumulativeDistance() {
+        val t0 = 1_700_000_000.0
+        val degPerSec = 10.0 / 111_320.0 // 10 m/s = 36 km/h northward
+        val gps = mutableListOf<GpsSample>()
+
+        // Leg 1: 60 points (~0.59 km)
+        for (i in 0 until 60) {
+            gps.add(
+                GpsSample(
+                    tSec = t0 + i,
+                    lat = 17.4300 + i * degPerSec,
+                    lon = 78.4000,
+                    speedMps = 10.0,
+                    accuracyM = 5f,
+                )
+            )
+        }
+        // 30-min parked break + ~200 m parking-lot offset, then Leg 2: 60 points (~0.59 km)
+        val leg2StartLat = 17.4300 + 59 * degPerSec + (200.0 / 111_320.0)
+        for (i in 0 until 60) {
+            gps.add(
+                GpsSample(
+                    tSec = t0 + 1860.0 + i,
+                    lat = leg2StartLat + i * degPerSec,
+                    lon = 78.4000,
+                    speedMps = 10.0,
+                    accuracyM = 5f,
+                )
+            )
+        }
+
+        val result = BrezzaTripAnalyticsPipeline.analyzeTrip(samples = emptyList(), gpsSamples = gps)
+        val totalCumKm = result.routeTrace.points.last().cumDistanceKm
+        // Active driving distance is ~1.18 km; the 0.20 km jump across the 30-min break must be excluded
+        assertThat(totalCumKm).isWithin(0.05).of(1.18)
+        assertThat(totalCumKm).isLessThan(1.25)
+        assertThat(result.stats.trip.legCount).isEqualTo(2)
+        assertThat(result.stats.trip.pausedS).isWithin(2.0).of(1800.0)
     }
 }

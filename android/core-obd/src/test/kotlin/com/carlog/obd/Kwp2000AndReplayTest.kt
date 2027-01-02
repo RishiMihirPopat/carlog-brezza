@@ -186,4 +186,78 @@ class Kwp2000AndReplayTest {
         }
         assertThat(dtcCancelled).isTrue()
     }
+
+    @Test
+    fun tripContinuationPolicyEnforcesWindowDirectionModeAndBounds() {
+        val fourPm = 1_765_880_000.0
+        val fourThirtyPm = fourPm + 1800.0
+
+        // 4:00 PM -> 4:30 PM (30 min gap <= 60 min window)
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(
+                previousEndedAtSec = fourPm,
+                newStartedAtSec = fourThirtyPm,
+                continuationWindowSeconds = 3600.0,
+            )
+        ).isTrue()
+
+        // Exact boundary 3600 s continues; 3601 s splits
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, fourPm + 3600.0, 3600.0)
+        ).isTrue()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, fourPm + 3601.0, 3600.0)
+        ).isFalse()
+
+        // Negative gap (out-of-order replay) must never merge
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourThirtyPm, fourPm, 3600.0)
+        ).isFalse()
+
+        // Disabled window (0.0) and negative/non-finite values must never merge
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, fourThirtyPm, 0.0)
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, fourThirtyPm, -60.0)
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(Double.NaN, fourThirtyPm, 3600.0)
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, Double.POSITIVE_INFINITY, 3600.0)
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(fourPm, fourThirtyPm, Double.NaN)
+        ).isFalse()
+
+        // Mode mismatch (OBD vs GPS-only) must split; matching GPS-only legs continue
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(
+                previousEndedAtSec = fourPm,
+                newStartedAtSec = fourThirtyPm,
+                continuationWindowSeconds = 3600.0,
+                previousWasGpsOnly = false,
+                newIsGpsOnly = true,
+            )
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(
+                previousEndedAtSec = fourPm,
+                newStartedAtSec = fourThirtyPm,
+                continuationWindowSeconds = 3600.0,
+                previousWasGpsOnly = true,
+                newIsGpsOnly = false,
+            )
+        ).isFalse()
+        assertThat(
+            TripContinuationPolicy.shouldContinueTrip(
+                previousEndedAtSec = fourPm,
+                newStartedAtSec = fourThirtyPm,
+                continuationWindowSeconds = 3600.0,
+                previousWasGpsOnly = true,
+                newIsGpsOnly = true,
+            )
+        ).isTrue()
+    }
 }

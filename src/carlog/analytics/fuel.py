@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from carlog.analytics.series import get_active_mask
 from carlog.config import FuelConfig
 from carlog.types import FillupIntervalSummary, FillupMileageSummary, FuelSummary
 
@@ -58,6 +59,7 @@ def estimate_trip_fuel(
         }
 
     dt_h = dt_s / 3600.0
+    active_leg = pd.Series(get_active_mask(grid), index=grid.index)
     rpm = grid["rpm"].fillna(0.0).clip(lower=0.0) if "rpm" in grid.columns else pd.Series(0.0, index=grid.index)
     speed = (
         grid["speed_kmh"].fillna(0.0).clip(lower=0.0)
@@ -69,8 +71,8 @@ def estimate_trip_fuel(
         if "engine_load_pct" in grid.columns
         else pd.Series(0.0, index=grid.index)
     )
-    running = (rpm > 300.0).astype(float)
-    idle_mask = (speed < 1.0) & (rpm > 300.0)
+    running = (active_leg & (rpm > 300.0)).astype(float)
+    idle_mask = active_leg & (speed < 1.0) & (rpm > 300.0)
 
     # Basis integrals saved in trip_stats for fast least-squares recalibration
     # Zero out fuel under diesel deceleration fuel cut-off (speed > 15, rpm > 1000, load < 2%)
@@ -82,11 +84,11 @@ def estimate_trip_fuel(
     running_hours = float(active_fueling.sum() * dt_h)
 
     if "fuel_rate_lph" in grid.columns and grid["fuel_rate_lph"].notna().any():
-        rate_lph = grid["fuel_rate_lph"].fillna(0.0).clip(lower=0.0)
+        rate_lph = grid["fuel_rate_lph"].fillna(0.0).clip(lower=0.0) * active_leg.astype(float)
         method = "direct_fuel_rate"
     elif "inj_qty_mm3" in grid.columns and grid["inj_qty_mm3"].notna().any():
         inj = grid["inj_qty_mm3"].fillna(0.0).clip(lower=0.0)
-        rate_lph = (inj * 120.0 * rpm) / 1_000_000.0
+        rate_lph = ((inj * 120.0 * rpm) / 1_000_000.0) * active_leg.astype(float)
         method = "mode22_inj_qty"
     else:
         rate_lph = active_coeffs.c_load * load_rpm_series + active_coeffs.c_idle * active_fueling

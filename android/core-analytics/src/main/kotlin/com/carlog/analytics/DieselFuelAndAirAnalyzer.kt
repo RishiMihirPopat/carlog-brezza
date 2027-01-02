@@ -101,6 +101,7 @@ object DieselFuelAndAirAnalyzer {
         }
 
         for (i in 0 until n) {
+            if (!grid.activeMask[i]) continue
             val r = rpm[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
             val v = speed[i].let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
             val l = load[i].let { if (it.isFinite()) it.coerceIn(0.0, 100.0) else 0.0 }
@@ -151,6 +152,7 @@ object DieselFuelAndAirAnalyzer {
             val smokeMask = BooleanArray(n)
             val afrAtStep = DoubleArray(n) { Double.NaN }
             for (i in 0 until n) {
+                if (!grid.activeMask[i]) continue
                 if (load[i] >= 70.0 && rateLph[i] >= 1.5 && maf[i] > 1.0) {
                     val afr = (maf[i] * 3600.0) / (rateLph[i] * settings.dieselDensityGpL)
                     afrAtStep[i] = afr

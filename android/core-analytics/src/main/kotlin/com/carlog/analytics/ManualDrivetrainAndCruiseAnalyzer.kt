@@ -59,6 +59,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         }
 
         val dtS = grid.dtS
+        val activeMask = grid.activeMask
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
         val rpm = grid.colOrZeros("rpm")
         val load = grid.colOrZeros("engine_load_pct")
@@ -67,13 +68,15 @@ object ManualDrivetrainAndCruiseAnalyzer {
         val normPedal = normalizePedal(rawPedal, speed, rpm, n)
 
         val ratio = DoubleArray(n) { i ->
-            if (rpm[i] >= 600.0) speed[i] / (rpm[i] / 1000.0) else 0.0
+            if (activeMask[i] && rpm[i] >= 600.0) speed[i] / (rpm[i] / 1000.0) else 0.0
         }
-        val dr = DoubleArray(n) { i -> if (i == 0) 0.0 else abs(ratio[i] - ratio[i - 1]) }
+        val dr = DoubleArray(n) { i ->
+            if (i == 0 || !activeMask[i] || !activeMask[i - 1]) 0.0 else abs(ratio[i] - ratio[i - 1])
+        }
 
         val stableRatios = mutableListOf<Double>()
         for (i in 0 until n) {
-            if (speed[i] >= 6.0 && rpm[i] >= 900.0 && dr[i] <= 1.5 && ratio[i] in 5.0..55.0) {
+            if (activeMask[i] && speed[i] >= 6.0 && rpm[i] >= 900.0 && dr[i] <= 1.5 && ratio[i] in 5.0..55.0) {
                 stableRatios.add(ratio[i])
             }
         }
@@ -83,7 +86,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
 
         val gears = IntArray(n)
         for (i in 0 until n) {
-            if (speed[i] >= 4.0 && rpm[i] >= 750.0 && ratio[i] >= 4.5 && dr[i] <= 2.0) {
+            if (activeMask[i] && speed[i] >= 4.0 && rpm[i] >= 750.0 && ratio[i] >= 4.5 && dr[i] <= 2.0) {
                 var bestG = 0
                 var bestDist = Double.MAX_VALUE
                 for (g in 0 until nGears) {
@@ -110,7 +113,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         val timeInGearS = (1..nGears).associate { g ->
             g.toString() to round1(gears.count { it == g } * dtS)
         }
-        val neutralCoastS = round1((0 until n).count { gears[it] == 0 && speed[it] >= 4.0 } * dtS)
+        val neutralCoastS = round1((0 until n).count { activeMask[it] && gears[it] == 0 && speed[it] >= 4.0 } * dtS)
         val totalEngaged = timeInGearS.values.sum()
         val timeInGearPct = timeInGearS.mapValues { (_, sec) ->
             if (totalEngaged > 0) round1(sec * 100.0 / totalEngaged) else 0.0
@@ -121,7 +124,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         val upshifts = mutableMapOf<String, MutableList<Pair<Double, Double>>>()
         val allUpshiftRpms = mutableListOf<Double>()
         val shiftJerks = mutableListOf<Double>()
-        val aLong = grid.col("imu_long_ms2") ?: computeSpeedAccel(speed, dtS)
+        val aLong = grid.col("imu_long_ms2") ?: computeSpeedAccel(speed, dtS, activeMask)
 
         val runs = gearRuns(gears)
         for (idx in 0 until runs.size - 1) {
@@ -168,7 +171,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         // Lugging per gear
         val luggingByGear = (1..nGears).associate { g ->
             val sec = (0 until n).count { i ->
-                gears[i] == g && speed[i] >= 8.0 && rpm[i] in 400.0..cfg.lugRpm && load[i] > cfg.lugLoadPct
+                activeMask[i] && gears[i] == g && speed[i] >= 8.0 && rpm[i] in 400.0..cfg.lugRpm && load[i] > cfg.lugLoadPct
             } * dtS
             g.toString() to round1(sec)
         }.filterValues { it > 0.0 }
@@ -178,6 +181,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         val slipPctArr = DoubleArray(n)
         val slipMask = BooleanArray(n)
         for (i in 1 until n) {
+            if (!activeMask[i] || !activeMask[i - 1]) continue
             val g = gears[i]
             if (g in 3..nGears && rpm[i] in 1700.0..2800.0 && load[i] >= 75.0 && normPedal[i] >= 40.0) {
                 val targetR = learned[g - 1]
@@ -214,7 +218,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         val cruiseMask = BooleanArray(n)
         if (rawPedal != null) {
             val rawCandidate = BooleanArray(n) { i ->
-                gears[i] >= 3 && rpm[i] >= 1100.0 && speed[i] >= 45.0 && load[i] >= 20.0 && normPedal[i] <= 2.0
+                activeMask[i] && gears[i] >= 3 && rpm[i] >= 1100.0 && speed[i] >= 45.0 && load[i] >= 20.0 && normPedal[i] <= 2.0
             }
             for ((t0, t1) in SeriesMath.contiguousRuns(rawCandidate, grid.t, minDurationS = 5.0, dtS = dtS)) {
                 for (i in 0 until n) {
@@ -232,6 +236,7 @@ object ManualDrivetrainAndCruiseAnalyzer {
         var totalHwyKm = 0.0
 
         for (i in 0 until n) {
+            if (!activeMask[i]) continue
             val stepKm = speed[i].coerceAtLeast(0.0) * dtH
             val stepFuel = fuelRateLph.getOrElse(i) { 0.0 } * dtH
             if (speed[i] >= 45.0) totalHwyKm += stepKm
@@ -363,10 +368,10 @@ object ManualDrivetrainAndCruiseAnalyzer {
         }
     }
 
-    private fun computeSpeedAccel(speed: DoubleArray, dtS: Double): DoubleArray {
+    private fun computeSpeedAccel(speed: DoubleArray, dtS: Double, activeMask: BooleanArray): DoubleArray {
         val sm = SeriesMath.rollingMean(speed, maxOf(1, (1.0 / dtS).roundToInt()))
         return DoubleArray(speed.size) { i ->
-            if (i == 0) 0.0 else ((sm[i] - sm[i - 1]) / 3.6) / dtS
+            if (i == 0 || !activeMask[i] || !activeMask[i - 1]) 0.0 else ((sm[i] - sm[i - 1]) / 3.6) / dtS
         }
     }
 

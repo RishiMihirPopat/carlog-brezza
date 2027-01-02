@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -209,13 +211,13 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 // Left Bento Tile: Avg Mileage + Lavender/Aqua Area Sparkline
-                Box(
+                Card(
+                    onClick = onOpenMileageTab,
+                    shape = ExpressiveCardShape,
+                    colors = CardDefaults.cardColors(containerColor = BgCard),
                     modifier = Modifier
                         .weight(1f)
-                        .height(206.dp)
-                        .clip(ExpressiveCardShape)
-                        .background(BgCard)
-                        .clickable(onClick = onOpenMileageTab),
+                        .height(206.dp),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxSize(),
@@ -250,19 +252,19 @@ fun HomeScreen(
                 }
 
                 // Right Bento Tile: Previous Trip Hero + Dark Glowing GPS Route Preview
-                Box(
+                Card(
+                    onClick = {
+                        if (latest != null) {
+                            onTripClick(latest.id)
+                        } else {
+                            onCreateSampleGpsTrip()
+                        }
+                    },
+                    shape = ExpressiveCardShape,
+                    colors = CardDefaults.cardColors(containerColor = BgCard),
                     modifier = Modifier
                         .weight(1.22f)
-                        .height(206.dp)
-                        .clip(ExpressiveCardShape)
-                        .background(BgCard)
-                        .clickable {
-                            if (latest != null) {
-                                onTripClick(latest.id)
-                            } else {
-                                onCreateSampleGpsTrip()
-                            }
-                        },
+                        .height(206.dp),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxSize(),
@@ -408,15 +410,32 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = TextPrimary,
                     )
-                    Text(
-                        text = activeBar.subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AccentAqua,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable {
-                            activeBar.tripId?.let(onTripClick)
-                        },
-                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgCardAlt)
+                            .clickable(enabled = activeBar.tripId != null) {
+                                activeBar.tripId?.let(onTripClick)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = activeBar.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AccentAqua,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (activeBar.tripId != null) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Open selected trip",
+                                tint = AccentAqua,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 ExpressiveCard(contentPadding = PaddingValues(16.dp)) {
@@ -424,6 +443,7 @@ fun HomeScreen(
                         items = barItems,
                         selectedIndex = safeBarIdx,
                         onSelect = { idx -> selectedBarIdx = idx },
+                        onSelectedClick = { idx -> barItems.getOrNull(idx)?.tripId?.let(onTripClick) },
                     )
                 }
             }
@@ -484,7 +504,13 @@ fun HomeScreen(
                 )
             }
             items(state.recentTrips, key = { it.id }) { trip ->
-                ExpressiveTripCard(trip = trip, onClick = { onTripClick(trip.id) })
+                val meta = state.tripMetaById[trip.id]
+                ExpressiveTripCard(
+                    trip = trip,
+                    onClick = { onTripClick(trip.id) },
+                    legCount = meta?.legCount ?: 1,
+                    pausedS = meta?.pausedS ?: 0.0,
+                )
             }
         }
 
@@ -523,6 +549,8 @@ private fun VehicleInlineStat(
 internal fun ExpressiveTripCard(
     trip: TripEntity,
     onClick: () -> Unit,
+    legCount: Int = 1,
+    pausedS: Double = 0.0,
 ) {
     val isGpsOnly = trip.fuelMethod == "gps_only_no_obd"
     val kml = if (!isGpsOnly && (trip.fuelLEst ?: 0.0) >= 0.02 && (trip.distanceKm ?: 0.0) >= 0.1) {
@@ -537,13 +565,37 @@ internal fun ExpressiveTripCard(
     }
 
     ExpressiveCard(onClick = onClick) {
-        Text(
-            text = trip.startedAt.take(16).replace("T", " · "),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            color = TextPrimary,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = trip.startedAt.take(16).replace("T", " · "),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(BgCardAlt),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = "Open trip report",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (trip.status == "active") TagPill("LIVE", color = StatusGreen)
+            if (trip.status == "interrupted") TagPill("PARTIAL", color = StatusAmber)
+            if (legCount > 1) TagPill("$legCount LEGS", color = AccentLavender)
             trip.driveType?.let { TagPill(it.uppercase(Locale.US)) }
             if (isGpsOnly) TagPill("GPS ONLY", color = AccentAqua)
             if ((trip.cruiseDistanceKm ?: 0.0) >= 0.5) TagPill("CRUISE", color = StatusGreen)
@@ -559,7 +611,11 @@ internal fun ExpressiveTripCard(
                 if (isGpsOnly) "GPS" else fmt("%.2f L", trip.fuelLEst ?: 0.0),
                 Modifier.weight(1f),
             )
-            MetricGridCell("Terrain", trip.terrainTag ?: "flat", Modifier.weight(1f))
+            MetricGridCell(
+                label = if (pausedS >= 60.0) "Break" else "Terrain",
+                value = if (pausedS >= 60.0) formatDur(pausedS) else (trip.terrainTag ?: "flat"),
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

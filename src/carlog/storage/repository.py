@@ -198,12 +198,36 @@ class Repository:
         self.conn.execute(
             """
             UPDATE trips
-            SET ecu_dist_start_km = COALESCE(?, ecu_dist_start_km),
+            SET ecu_dist_start_km = COALESCE(ecu_dist_start_km, ?),
                 ecu_dist_end_km = COALESCE(?, ecu_dist_end_km),
                 updated_at = ?
             WHERE id = ?
             """,
             (start_km, end_km, now, trip_id),
+        )
+        self._maybe_commit()
+
+    def get_latest_trip(self, vehicle_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT * FROM trips
+            WHERE vehicle_id = ?
+            ORDER BY started_at DESC
+            LIMIT 1
+            """,
+            (vehicle_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def reopen_trip(self, trip_id: str) -> None:
+        now = utc_iso()
+        self.conn.execute(
+            """
+            UPDATE trips
+            SET ended_at = NULL, status = 'active', updated_at = ?
+            WHERE id = ?
+            """,
+            (now, trip_id),
         )
         self._maybe_commit()
 

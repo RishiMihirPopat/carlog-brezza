@@ -43,6 +43,7 @@ class StorageConfig:
 @dataclass
 class TripConfig:
     end_grace_s: float = 90.0
+    continuation_window_s: float = 3600.0
 
 
 @dataclass
@@ -118,6 +119,8 @@ def validate_config(cfg: AppConfig) -> AppConfig:
         raise ValueError("storage.commit_interval_s must be > 0")
     if cfg.trip.end_grace_s < 0:
         raise ValueError("trip.end_grace_s must be >= 0")
+    if cfg.trip.continuation_window_s < 0:
+        raise ValueError("trip.continuation_window_s must be >= 0")
     if cfg.fuel.price_per_litre <= 0:
         raise ValueError("fuel.price_per_litre must be > 0")
     if cfg.fuel.c_load_seed <= 0 or cfg.fuel.c_idle_seed < 0:

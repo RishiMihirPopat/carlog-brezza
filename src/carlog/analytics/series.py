@@ -21,6 +21,30 @@ FAST_METRICS = {
 
 
 MAX_GRID_STEPS = 288_000  # 20 hours at 4 Hz (0.25 s)
+SESSION_GAP_THRESHOLD_S = 15.0
+
+
+def get_active_mask(grid: pd.DataFrame) -> np.ndarray:
+    """Return boolean active-leg mask for `grid`, defaulting to all-True for manually built frames."""
+    raw = grid.attrs.get("active_mask")
+    if raw is not None and len(raw) == len(grid):
+        return np.asarray(raw, dtype=bool)
+    return np.ones(len(grid), dtype=bool)
+
+
+def _active_leg_slices(active_mask: np.ndarray) -> list[tuple[int, int]]:
+    slices: list[tuple[int, int]] = []
+    n = len(active_mask)
+    i = 0
+    while i < n:
+        if not active_mask[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and active_mask[i]:
+            i += 1
+        slices.append((start, i))
+    return slices
 
 
 def samples_to_grid(
@@ -30,7 +54,9 @@ def samples_to_grid(
 ) -> pd.DataFrame:
     """Pivot raw (t, pid, value) rows onto a uniform 250 ms time grid (indexed by float seconds).
 
-    Fast sensors interpolate across short gaps (<= 4 s); slow/medium sensors forward-fill.
+    Fast sensors interpolate across short gaps (<= 4 s) within each active leg;
+    slow/medium sensors forward-fill within each active leg first. Parked breaks
+    > SESSION_GAP_THRESHOLD_S are flagged False in `grid.attrs["active_mask"]`.
     """
     if not samples or freq_s <= 0.0:
         return pd.DataFrame()
@@ -38,7 +64,10 @@ def samples_to_grid(
     df = pd.DataFrame(samples, columns=["t", "pid", "value"])
     df["t"] = pd.to_numeric(df["t"], errors="coerce")
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    df = df[np.isfinite(df["t"]) & np.isfinite(df["value"])]
+    df = df[
+        np.isfinite(df["t"].to_numpy(dtype=float))
+        & np.isfinite(df["value"].to_numpy(dtype=float))
+    ]
     if df.empty:
         return pd.DataFrame()
 
@@ -58,12 +87,45 @@ def samples_to_grid(
         t_max = float(df["t"].iloc[-1])
 
     if t_max - t_min < freq_s:
-        pivoted = df.pivot_table(index=np.zeros(len(df), dtype=int), columns="pid", values="value", aggfunc="mean")
+        pivoted = df.pivot_table(
+            index=pd.Series(np.zeros(len(df), dtype=int), index=df.index),
+            columns="pid",
+            values="value",
+            aggfunc="mean",
+        )
         pivoted.index = pd.Index([t_min], name="t")
+        pivoted.attrs["active_mask"] = np.ones(len(pivoted), dtype=bool)
+        pivoted.attrs["leg_count"] = 1
+        pivoted.attrs["paused_s"] = 0.0
         return pivoted
 
     n_steps = min(max_steps, int(np.floor((t_max - t_min) / freq_s)) + 1)
     grid_t = t_min + np.arange(n_steps, dtype=float) * freq_s
+
+    # Detect active driving legs separated by parked breaks > SESSION_GAP_THRESHOLD_S
+    times = df["t"].to_numpy(dtype=float)
+    legs: list[tuple[float, float]] = []
+    leg_start_t = float(times[0])
+    leg_end_t = float(times[0])
+    for tk_val in times[1:]:
+        tk = float(tk_val)
+        if tk - leg_end_t > SESSION_GAP_THRESHOLD_S:
+            legs.append((leg_start_t, leg_end_t))
+            leg_start_t = tk
+        leg_end_t = tk
+    legs.append((leg_start_t, leg_end_t))
+
+    leg_count = len(legs)
+    paused_s = sum(max(0.0, legs[i][0] - legs[i - 1][1]) for i in range(1, leg_count))
+    active_mask = np.zeros(n_steps, dtype=bool)
+    half_dt = freq_s * 0.5
+    leg_idx = 0
+    for i in range(n_steps):
+        ti = float(grid_t[i])
+        while leg_idx < leg_count and ti > legs[leg_idx][1] + half_dt:
+            leg_idx += 1
+        if leg_idx < leg_count and ti >= legs[leg_idx][0] - half_dt:
+            active_mask[i] = True
 
     # Bin timestamps onto nearest 250 ms grid point
     df["bin_idx"] = np.clip(
@@ -76,12 +138,25 @@ def samples_to_grid(
     pivoted.index = pd.Index(grid_t, name="t")
 
     max_fast_gap = max(1, round(4.0 / freq_s))
+    leg_slices = _active_leg_slices(active_mask)
     for col in pivoted.columns:
         if col in FAST_METRICS:
-            pivoted[col] = pivoted[col].interpolate(method="linear", limit=max_fast_gap)
+            values = pivoted[col].to_numpy(dtype=float, copy=True)
+            for start, end in leg_slices:
+                seg = pd.Series(values[start:end]).interpolate(method="linear", limit=max_fast_gap)
+                values[start:end] = seg.to_numpy(dtype=float)
+            values[~active_mask] = np.nan
+            pivoted[col] = values
         else:
-            pivoted[col] = pivoted[col].ffill().bfill()
+            values = pivoted[col].to_numpy(dtype=float, copy=True)
+            for start, end in leg_slices:
+                seg = pd.Series(values[start:end]).ffill().bfill()
+                values[start:end] = seg.to_numpy(dtype=float)
+            pivoted[col] = pd.Series(values, index=pivoted.index).ffill().bfill()
 
+    pivoted.attrs["active_mask"] = active_mask
+    pivoted.attrs["leg_count"] = leg_count
+    pivoted.attrs["paused_s"] = round(paused_s, 1)
     return pivoted
 
 

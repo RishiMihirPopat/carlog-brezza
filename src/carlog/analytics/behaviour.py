@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from carlog.analytics.series import contiguous_runs
+from carlog.analytics.series import contiguous_runs, get_active_mask
 from carlog.config import BehaviourConfig
 from carlog.types import BehaviourSummary
 
@@ -55,21 +55,34 @@ def detect_harsh_events(
     if grid.empty:
         return []
 
+    active_leg_arr = get_active_mask(grid)
+    active_leg = pd.Series(active_leg_arr, index=grid.index)
+    prev_active = active_leg.shift(1, fill_value=False)
+
     if "accel_long_ms2" in grid.columns and grid["accel_long_ms2"].notna().any():
-        accel = grid["accel_long_ms2"].rolling(window=max(1, round(0.5 / dt_s)), min_periods=1).mean()
+        accel = grid["accel_long_ms2"].where(active_leg).rolling(
+            window=max(1, round(0.5 / dt_s)), min_periods=1
+        ).mean()
+        accel = accel.where(active_leg, 0.0)
         source = "accelerometer"
     elif "speed_kmh" in grid.columns:
         win = max(1, round(1.0 / dt_s))
-        v_ms = (grid["speed_kmh"].interpolate(limit=8).rolling(window=win, min_periods=1).mean()) / 3.6
-        accel = v_ms.diff() / dt_s
+        v_ms = (
+            grid["speed_kmh"]
+            .where(active_leg)
+            .interpolate(limit=8)
+            .rolling(window=win, min_periods=1)
+            .mean()
+        ) / 3.6
+        accel = (v_ms.diff() / dt_s).where(active_leg & prev_active, 0.0)
         source = "obd_speed"
     else:
         return []
 
     events: list[DrivingEvent] = []
     for kind, mask in (
-        ("harsh_accel", accel > cfg.harsh_accel_ms2),
-        ("harsh_brake", accel < -cfg.harsh_brake_ms2),
+        ("harsh_accel", active_leg & (accel > cfg.harsh_accel_ms2)),
+        ("harsh_brake", active_leg & (accel < -cfg.harsh_brake_ms2)),
     ):
         for t0, t1 in contiguous_runs(mask, min_duration_s=1.0, dt_s=dt_s):
             seg = accel.loc[(accel.index >= t0) & (accel.index < t1)]
@@ -112,6 +125,7 @@ def analyze_behaviour(
             "eco_weights": ECO_PENALTY_WEIGHTS,
         }
 
+    active_leg = pd.Series(get_active_mask(grid), index=grid.index)
     events: list[DrivingEvent] = list(detect_harsh_events(grid, cfg, dt_s=dt_s))
     speed = grid["speed_kmh"].fillna(0.0) if "speed_kmh" in grid.columns else pd.Series(0.0, index=grid.index)
     rpm = grid["rpm"].fillna(0.0) if "rpm" in grid.columns else pd.Series(0.0, index=grid.index)
@@ -127,7 +141,7 @@ def analyze_behaviour(
     )
 
     # 1. Over-revving (RPM > 4000 on 1.3 DDiS)
-    over_rev_mask = rpm > cfg.over_rev_rpm
+    over_rev_mask = active_leg & (rpm > cfg.over_rev_rpm)
     over_rev_s = float(over_rev_mask.sum() * dt_s)
     for t0, t1 in contiguous_runs(over_rev_mask, min_duration_s=1.0, dt_s=dt_s):
         seg_rpm = rpm.loc[(rpm.index >= t0) & (rpm.index < t1)]
@@ -143,7 +157,7 @@ def analyze_behaviour(
         )
 
     # 2. Lugging: low RPM + high load while moving (strains 1.3 DDiS bottom end / flywheel)
-    lug_mask = (speed >= 8.0) & (rpm > 400.0) & (rpm < cfg.lug_rpm) & (load > cfg.lug_load_pct)
+    lug_mask = active_leg & (speed >= 8.0) & (rpm > 400.0) & (rpm < cfg.lug_rpm) & (load > cfg.lug_load_pct)
     lugging_s = float(lug_mask.sum() * dt_s)
     for t0, t1 in contiguous_runs(lug_mask, min_duration_s=1.5, dt_s=dt_s):
         seg_rpm = rpm.loc[(rpm.index >= t0) & (rpm.index < t1)]
@@ -163,7 +177,7 @@ def analyze_behaviour(
         )
 
     # 3. Long idling (> 120 s stationary with engine running)
-    idle_mask = (speed < 1.0) & (rpm > 300.0)
+    idle_mask = active_leg & (speed < 1.0) & (rpm > 300.0)
     for t0, t1 in contiguous_runs(idle_mask, min_duration_s=cfg.long_idle_s, dt_s=dt_s):
         events.append(
             DrivingEvent(
@@ -176,7 +190,7 @@ def analyze_behaviour(
         )
 
     # 4. Cold-engine abuse (high RPM or high load while coolant < 60 C)
-    cold_mask = (coolant < cfg.cold_coolant_c) & ((rpm > cfg.cold_rpm) | (load > cfg.cold_load_pct))
+    cold_mask = active_leg & (coolant < cfg.cold_coolant_c) & ((rpm > cfg.cold_rpm) | (load > cfg.cold_load_pct))
     cold_abuse_s = float(cold_mask.sum() * dt_s)
     for t0, t1 in contiguous_runs(cold_mask, min_duration_s=1.5, dt_s=dt_s):
         seg_c = coolant.loc[(coolant.index >= t0) & (coolant.index < t1)]
@@ -199,33 +213,36 @@ def analyze_behaviour(
 
     # 5. Turbo cool-down check: sustained high load in final 60 s before engine shutoff
     hot_turbo = False
-    running_indices = rpm[rpm > 300.0].index
+    running_indices = rpm[active_leg & (rpm > 300.0)].index
     if len(running_indices) > 0:
         t_last_run = float(running_indices[-1])
         tail_start = t_last_run - cfg.turbo_hot_window_s
+        tail_active = active_leg.loc[(grid.index >= tail_start) & (grid.index <= t_last_run)]
         tail_load = load.loc[(load.index >= tail_start) & (load.index <= t_last_run)]
-        hot_runs = contiguous_runs(tail_load > cfg.turbo_hot_load_pct, min_duration_s=5.0, dt_s=dt_s)
+        hot_runs = contiguous_runs(tail_active & (tail_load > cfg.turbo_hot_load_pct), min_duration_s=5.0, dt_s=dt_s)
         if hot_runs:
             last_hot_end = hot_runs[-1][1]
             cooldown_after_s = max(0.0, t_last_run - last_hot_end)
             if cooldown_after_s < 15.0:
                 hot_turbo = True
+                active_tail_load = tail_load.loc[tail_active]
+                peak_tail = float(active_tail_load.max()) if not active_tail_load.empty else 0.0
                 events.append(
                     DrivingEvent(
                         type="hot_turbo_shutdown",
                         t_start=hot_runs[-1][0],
                         t_end=t_last_run,
-                        severity=float(tail_load.max()),
+                        severity=peak_tail,
                         details={
-                            "peak_load_pct": round(float(tail_load.max()), 1),
+                            "peak_load_pct": round(peak_tail, 1),
                             "cooldown_s": round(cooldown_after_s, 1),
                         },
                     )
                 )
 
     # 6. Diesel coasting / engine braking (zero fuel cut-off: load < 5%, RPM > 1000, speed > 15)
-    moving_s = float((speed >= 1.0).sum() * dt_s)
-    coast_s = float(((speed > 15.0) & (rpm > 1000.0) & (load < 5.0)).sum() * dt_s)
+    moving_s = float((active_leg & (speed >= 1.0)).sum() * dt_s)
+    coast_s = float((active_leg & (speed > 15.0) & (rpm > 1000.0) & (load < 5.0)).sum() * dt_s)
     coasting_pct = round((coast_s * 100.0 / moving_s), 1) if moving_s > 0 else 0.0
 
     events.sort(key=lambda e: e.t_start)

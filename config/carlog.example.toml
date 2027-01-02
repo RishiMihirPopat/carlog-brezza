@@ -19,7 +19,8 @@ commit_interval_s = 2.0
 capabilities_path = "config/capabilities.json"
 
 [trip]
-end_grace_s = 90.0          # engine off > 90 s finalises the trip
+end_grace_s = 90.0          # engine off > 90 s finalises the current leg
+continuation_window_s = 3600.0  # restarting within 1 hour continues the same trip
 
 [behaviour]
 harsh_accel_ms2 = 2.5

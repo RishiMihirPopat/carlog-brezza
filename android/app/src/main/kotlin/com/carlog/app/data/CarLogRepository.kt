@@ -12,10 +12,20 @@ import com.carlog.model.GpsSample
 import com.carlog.model.ImuSample
 import com.carlog.model.MaintenanceStatusItem
 import com.carlog.model.SamplePoint
+import com.carlog.obd.TripContinuationPolicy
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.util.UUID
+
+data class TripStartResult(
+    val tripId: String,
+    val resumed: Boolean,
+    val priorDistanceKm: Double = 0.0,
+    val priorFuelLitres: Double = 0.0,
+    val priorDurationS: Double = 0.0,
+    val priorGpsPoints: Int = 0,
+)
 
 class CarLogRepository(
     private val database: CarLogDatabase,
@@ -25,6 +35,8 @@ class CarLogRepository(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     suspend fun <R> runInTransaction(block: suspend () -> R): R = database.withTransaction(block)
+
+    fun endGraceSeconds(): Double = configStore.current().endGraceSeconds
 
     companion object {
         private val DEFAULT_BREZZA_SERVICE = listOf(
@@ -40,6 +52,9 @@ class CarLogRepository(
     fun newId(): String = UUID.randomUUID().toString()
     fun nowIso(epochSec: Double? = null): String =
         if (epochSec == null) Instant.now().toString() else Instant.ofEpochMilli((epochSec * 1000.0).toLong()).toString()
+
+    private fun parseIsoSecondsOrNull(iso: String?): Double? =
+        if (iso.isNullOrBlank()) null else runCatching { Instant.parse(iso).toEpochMilli() / 1000.0 }.getOrNull()
 
     suspend fun ensureDefaultVehicle(calibrationId: String? = null): VehicleEntity = database.withTransaction {
         val cfg = configStore.current()
@@ -87,44 +102,128 @@ class CarLogRepository(
         vehicle
     }
 
+    suspend fun startOrContinueTrip(
+        startedAtSec: Double,
+        restingBatteryV: Double?,
+        crankMinV: Double?,
+        isGpsOnly: Boolean = false,
+        allowContinuation: Boolean = true,
+    ): TripStartResult {
+        var recoveredOrphanId: String? = null
+        val startResult = database.withTransaction {
+            val vehicle = ensureDefaultVehicle()
+            val cfg = configStore.current()
+            val windowS = if (allowContinuation) cfg.tripContinuationWindowSeconds else 0.0
+            val latest = dao.getLatestTrip()
+            if (latest != null && latest.vehicleId == vehicle.id) {
+                val prevEndedAtSec = parseIsoSecondsOrNull(latest.endedAt)
+                    ?: listOfNotNull(
+                        dao.getMaxSampleTimeForTrip(latest.id),
+                        dao.getMaxGpsTimeForTrip(latest.id),
+                    ).maxOrNull()
+                    ?: parseIsoSecondsOrNull(latest.startedAt)
+                val prevWasGpsOnly = if (latest.fuelMethod != null) {
+                    latest.fuelMethod == "gps_only_no_obd"
+                } else {
+                    dao.getSampleCountForTrip(latest.id) == 0 && dao.getGpsCountForTrip(latest.id) > 0
+                }
+
+                if (windowS > 0.0 &&
+                    prevEndedAtSec != null &&
+                    TripContinuationPolicy.shouldContinueTrip(
+                        previousEndedAtSec = prevEndedAtSec,
+                        newStartedAtSec = startedAtSec,
+                        continuationWindowSeconds = windowS,
+                        previousWasGpsOnly = prevWasGpsOnly,
+                        newIsGpsOnly = isGpsOnly,
+                    )
+                ) {
+                    val now = nowIso()
+                    dao.upsertTrip(latest.copy(endedAt = null, status = "active", updatedAt = now))
+                    val existingMetrics = dao.getHealthForTrip(latest.id).map { it.metric }.toSet()
+                    val startedIso = nowIso(startedAtSec)
+                    val preSnaps = mutableListOf<HealthSnapshotEntity>()
+                    if (restingBatteryV != null && "resting_battery_v" !in existingMetrics) {
+                        preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, latest.id, startedIso, "resting_battery_v", restingBatteryV, startedIso, startedIso))
+                    }
+                    if (crankMinV != null && "crank_min_v" !in existingMetrics) {
+                        preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, latest.id, startedIso, "crank_min_v", crankMinV, startedIso, startedIso))
+                    }
+                    if (preSnaps.isNotEmpty()) dao.insertHealthSnapshots(preSnaps)
+
+                    val priorStats = parseStats(dao.getTripStats(latest.id)?.statsJson)
+                    val priorGpsCount = if (isGpsOnly) dao.getGpsCountForTrip(latest.id) else 0
+                    return@withTransaction TripStartResult(
+                        tripId = latest.id,
+                        resumed = true,
+                        priorDistanceKm = latest.distanceKm ?: priorStats?.trip?.distanceKm ?: 0.0,
+                        priorFuelLitres = latest.fuelLEst ?: priorStats?.fuel?.fuelLitres ?: 0.0,
+                        priorDurationS = priorStats?.trip?.durationS ?: 0.0,
+                        priorGpsPoints = priorGpsCount,
+                    )
+                } else if (latest.status == "active" && prevEndedAtSec != null) {
+                    dao.upsertTrip(
+                        latest.copy(
+                            endedAt = nowIso(prevEndedAtSec),
+                            status = "interrupted",
+                            updatedAt = nowIso(),
+                        )
+                    )
+                    recoveredOrphanId = latest.id
+                }
+            }
+
+            val tid = newId()
+            val startedIso = nowIso(startedAtSec)
+            val odoEst = estimateCurrentOdometerKm(atIso = startedIso)
+            dao.upsertTrip(
+                TripEntity(
+                    id = tid,
+                    vehicleId = vehicle.id,
+                    startedAt = startedIso,
+                    endedAt = null,
+                    status = "active",
+                    distanceKm = null,
+                    fuelLEst = null,
+                    fuelMethod = null,
+                    odoStartEst = odoEst,
+                    driveType = null,
+                    terrainTag = null,
+                    ecoScore = null,
+                    cruiseDistanceKm = null,
+                    createdAt = startedIso,
+                    updatedAt = startedIso,
+                )
+            )
+            val preSnaps = mutableListOf<HealthSnapshotEntity>()
+            restingBatteryV?.let {
+                preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, tid, startedIso, "resting_battery_v", it, startedIso, startedIso))
+            }
+            crankMinV?.let {
+                preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, tid, startedIso, "crank_min_v", it, startedIso, startedIso))
+            }
+            if (preSnaps.isNotEmpty()) dao.insertHealthSnapshots(preSnaps)
+            TripStartResult(tripId = tid, resumed = false)
+        }
+        recoveredOrphanId?.let { orphanId ->
+            runCatching { analyzeAndPersistTrip(orphanId) }
+        }
+        return startResult
+    }
+
     suspend fun startTrip(
         startedAtSec: Double,
         restingBatteryV: Double?,
         crankMinV: Double?,
-    ): String = database.withTransaction {
-        val vehicle = ensureDefaultVehicle()
-        val tid = newId()
-        val startedIso = nowIso(startedAtSec)
-        val odoEst = estimateCurrentOdometerKm(atIso = startedIso)
-        dao.upsertTrip(
-            TripEntity(
-                id = tid,
-                vehicleId = vehicle.id,
-                startedAt = startedIso,
-                endedAt = null,
-                status = "active",
-                distanceKm = null,
-                fuelLEst = null,
-                fuelMethod = null,
-                odoStartEst = odoEst,
-                driveType = null,
-                terrainTag = null,
-                ecoScore = null,
-                cruiseDistanceKm = null,
-                createdAt = startedIso,
-                updatedAt = startedIso,
-            )
-        )
-        val preSnaps = mutableListOf<HealthSnapshotEntity>()
-        restingBatteryV?.let {
-            preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, tid, startedIso, "resting_battery_v", it, startedIso, startedIso))
-        }
-        crankMinV?.let {
-            preSnaps.add(HealthSnapshotEntity(newId(), vehicle.id, tid, startedIso, "crank_min_v", it, startedIso, startedIso))
-        }
-        if (preSnaps.isNotEmpty()) dao.insertHealthSnapshots(preSnaps)
-        tid
-    }
+        isGpsOnly: Boolean = false,
+        allowContinuation: Boolean = true,
+    ): String = startOrContinueTrip(
+        startedAtSec = startedAtSec,
+        restingBatteryV = restingBatteryV,
+        crankMinV = crankMinV,
+        isGpsOnly = isGpsOnly,
+        allowContinuation = allowContinuation,
+    ).tripId
 
     suspend fun appendSamples(tripId: String, samples: List<SamplePoint>) {
         if (samples.isEmpty()) return
@@ -236,6 +335,38 @@ class CarLogRepository(
         }
 
         return result
+    }
+
+    suspend fun analyzeTripPreview(tripId: String): TripAnalysisResult? {
+        dao.getTrip(tripId) ?: return null
+        val cfg = configStore.current()
+        val rawSamples = dao.getSamplesForTrip(tripId).map { SamplePoint(it.t, it.pid, it.value) }
+        val gpsSamples = dao.getGpsForTrip(tripId).map { GpsSample(it.t, it.lat, it.lon, it.speedMps, it.altitudeM, it.accuracyM) }
+        val imuSamples = dao.getImuForTrip(tripId).map { ImuSample(it.t, it.linAx, it.linAy, it.linAz, it.gravX, it.gravY, it.gravZ, it.gyroNormRadS) }
+        if (rawSamples.isEmpty() && gpsSamples.isEmpty()) return null
+        val priorHealth = dao.getHealthForTrip(tripId).associate { it.metric to it.value }
+        val fuelCoeffs = runCatching { computeFuelCalibration(cfg) }.getOrNull()
+        val priorRatios = runCatching { latestLearnedGearRatios(excludeTripId = tripId) }.getOrNull()
+        return BrezzaTripAnalyticsPipeline.analyzeTrip(
+            samples = rawSamples,
+            gpsSamples = gpsSamples,
+            imuSamples = imuSamples,
+            config = cfg,
+            fuelCoeffs = fuelCoeffs,
+            priorGearRatios = priorRatios,
+            preCrankRestingV = priorHealth["resting_battery_v"],
+            preCrankMinV = priorHealth["crank_min_v"],
+        )
+    }
+
+    suspend fun ensureTripAnalyzed(tripId: String): TripAnalysisResult? {
+        if (dao.getTripStats(tripId) != null) return null
+        val trip = dao.getTrip(tripId) ?: return null
+        return if (trip.status != "active") {
+            analyzeAndPersistTrip(tripId)
+        } else {
+            analyzeTripPreview(tripId)
+        }
     }
 
     suspend fun recomputeAllTrips(): Int {
@@ -477,7 +608,7 @@ class CarLogRepository(
         val nowSec = System.currentTimeMillis() / 1000.0
         val durationS = 720 // 12 minutes
         val startSec = nowSec - durationS - 60.0
-        val tid = startTrip(startSec, restingBatteryV = 12.6, crankMinV = 10.4)
+        val tid = startTrip(startSec, restingBatteryV = 12.6, crankMinV = 10.4, allowContinuation = false)
 
         // Realistic Hyderabad route waypoints (Jubilee Hills -> Road No. 45 -> Durgam Cheruvu -> Hitech City -> Gachibowli)
         val waypoints = listOf(

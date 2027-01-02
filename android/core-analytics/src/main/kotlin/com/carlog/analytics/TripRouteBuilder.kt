@@ -64,13 +64,14 @@ object TripRouteBuilder {
         var prevKept: GpsSample? = null
 
         for (g in cleanGps) {
-            val segDistKm = if (prevKept != null) {
+            val isGapJump = prevKept != null && (g.tSec - prevKept.tSec) > SeriesMath.SESSION_GAP_THRESHOLD_S
+            val segDistKm = if (prevKept != null && !isGapJump) {
                 SeriesMath.haversineKm(prevKept.lat, prevKept.lon, g.lat, g.lon)
             } else {
                 0.0
             }
-            val segDtS = if (prevKept != null) maxOf(0.25, g.tSec - prevKept.tSec) else 1.0
-            val impliedKmh = (segDistKm / segDtS) * 3600.0
+            val segDtS = if (prevKept != null && !isGapJump) maxOf(0.25, g.tSec - prevKept.tSec) else 1.0
+            val impliedKmh = if (isGapJump) 0.0 else (segDistKm / segDtS) * 3600.0
 
             val idx = if (nGrid > 0) {
                 ((g.tSec - tStartGrid) / grid.dtS).roundToInt().coerceIn(0, nGrid - 1)
@@ -86,8 +87,8 @@ object TripRouteBuilder {
             }
             val speedKmh = (obdSpeedKmh ?: gpsSpeedKmh ?: impliedKmh).coerceIn(0.0, MAX_IMPLIED_SPEED_KMH)
 
-            // Ignore tiny stationary jitter < 2 m when essentially stopped
-            if (prevKept != null && (segDistKm >= 0.002 || speedKmh >= 2.0)) {
+            // Ignore tiny stationary jitter < 2 m when essentially stopped and parked leg jumps
+            if (prevKept != null && !isGapJump && (segDistKm >= 0.002 || speedKmh >= 2.0)) {
                 cumDistKm += segDistKm
             }
             prevKept = g

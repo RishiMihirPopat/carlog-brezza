@@ -36,6 +36,7 @@ object BehaviourAndVirtualDynoAnalyzer {
         }
 
         val dtS = grid.dtS
+        val activeMask = grid.activeMask
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
         val rpm = grid.colOrZeros("rpm")
         val load = grid.colOrZeros("engine_load_pct")
@@ -47,13 +48,16 @@ object BehaviourAndVirtualDynoAnalyzer {
         // 1. Harsh acceleration & harsh braking (prefer gravity-aligned IMU, fallback to speed dv/dt)
         val imuLong = grid.col("imu_long_ms2")
         val (aLong, accelSrc) = if (imuLong != null) {
-            SeriesMath.rollingMean(imuLong, maxOf(1, (0.5 / dtS).roundToInt())) to "phone_imu"
+            val smImu = rollingMeanPerLeg(imuLong, maxOf(1, (0.5 / dtS).roundToInt()), activeMask)
+            DoubleArray(n) { i -> if (activeMask[i]) smImu[i] else 0.0 } to "phone_imu"
         } else {
-            val smV = SeriesMath.rollingMean(speed, maxOf(1, (1.0 / dtS).roundToInt()))
-            DoubleArray(n) { i -> if (i == 0) 0.0 else ((smV[i] - smV[i - 1]) / 3.6) / dtS } to "obd_speed"
+            val smV = rollingMeanPerLeg(speed, maxOf(1, (1.0 / dtS).roundToInt()), activeMask)
+            DoubleArray(n) { i ->
+                if (i == 0 || !activeMask[i] || !activeMask[i - 1]) 0.0 else ((smV[i] - smV[i - 1]) / 3.6) / dtS
+            } to "obd_speed"
         }
 
-        val harshAccelMask = BooleanArray(n) { aLong[it] > cfg.harshAccelMs2 }
+        val harshAccelMask = BooleanArray(n) { activeMask[it] && aLong[it] > cfg.harshAccelMs2 }
         for ((t0, t1) in SeriesMath.contiguousRuns(harshAccelMask, grid.t, 1.0, dtS)) {
             val peak = sliceMaxAbs(aLong, grid.t, t0, t1)
             events.add(
@@ -64,7 +68,7 @@ object BehaviourAndVirtualDynoAnalyzer {
             )
         }
 
-        val harshBrakeMask = BooleanArray(n) { aLong[it] < -cfg.harshBrakeMs2 }
+        val harshBrakeMask = BooleanArray(n) { activeMask[it] && aLong[it] < -cfg.harshBrakeMs2 }
         for ((t0, t1) in SeriesMath.contiguousRuns(harshBrakeMask, grid.t, 1.0, dtS)) {
             val peak = sliceMaxAbs(aLong, grid.t, t0, t1)
             events.add(
@@ -77,8 +81,8 @@ object BehaviourAndVirtualDynoAnalyzer {
 
         // Lateral harsh cornering when phone IMU is available
         grid.col("imu_lat_ms2")?.let { imuLat ->
-            val smLat = SeriesMath.rollingMean(imuLat, maxOf(1, (0.5 / dtS).roundToInt()))
-            val cornerMask = BooleanArray(n) { speed[it] >= 20.0 && abs(smLat[it]) > cfg.harshCornerMs2 }
+            val smLat = rollingMeanPerLeg(imuLat, maxOf(1, (0.5 / dtS).roundToInt()), activeMask)
+            val cornerMask = BooleanArray(n) { activeMask[it] && speed[it] >= 20.0 && abs(smLat[it]) > cfg.harshCornerMs2 }
             for ((t0, t1) in SeriesMath.contiguousRuns(cornerMask, grid.t, 1.0, dtS)) {
                 val peak = sliceMaxAbs(smLat, grid.t, t0, t1)
                 events.add(
@@ -91,7 +95,7 @@ object BehaviourAndVirtualDynoAnalyzer {
         }
 
         // 2. Over-revving (> 4000 RPM)
-        val overRevMask = BooleanArray(n) { rpm[it] > cfg.overRevRpm }
+        val overRevMask = BooleanArray(n) { activeMask[it] && rpm[it] > cfg.overRevRpm }
         val overRevS = overRevMask.count { it } * dtS
         for ((t0, t1) in SeriesMath.contiguousRuns(overRevMask, grid.t, 1.0, dtS)) {
             val peak = sliceMaxAbs(rpm, grid.t, t0, t1)
@@ -100,7 +104,7 @@ object BehaviourAndVirtualDynoAnalyzer {
 
         // 3. Diesel Lugging (RPM < 1400 with load > 70% while moving >= 8 km/h)
         val lugMask = BooleanArray(n) {
-            speed[it] >= 8.0 && rpm[it] > 400.0 && rpm[it] < cfg.lugRpm && load[it] > cfg.lugLoadPct
+            activeMask[it] && speed[it] >= 8.0 && rpm[it] > 400.0 && rpm[it] < cfg.lugRpm && load[it] > cfg.lugLoadPct
         }
         val luggingS = lugMask.count { it } * dtS
         for ((t0, t1) in SeriesMath.contiguousRuns(lugMask, grid.t, 1.5, dtS)) {
@@ -114,7 +118,7 @@ object BehaviourAndVirtualDynoAnalyzer {
         }
 
         // 4. Long stationary idling (> 120 s)
-        val idleMask = BooleanArray(n) { speed[it] < 1.0 && rpm[it] > 300.0 }
+        val idleMask = BooleanArray(n) { activeMask[it] && speed[it] < 1.0 && rpm[it] > 300.0 }
         for ((t0, t1) in SeriesMath.contiguousRuns(idleMask, grid.t, cfg.longIdleS, dtS)) {
             events.add(
                 DrivingEventRecord(
@@ -126,7 +130,7 @@ object BehaviourAndVirtualDynoAnalyzer {
 
         // 5. Cold-engine abuse (coolant < 60 C + high RPM or high load)
         val coldMask = BooleanArray(n) {
-            coolant[it] < cfg.coldCoolantC && (rpm[it] > cfg.coldRpm || load[it] > cfg.coldLoadPct)
+            activeMask[it] && coolant[it] < cfg.coldCoolantC && (rpm[it] > cfg.coldRpm || load[it] > cfg.coldLoadPct)
         }
         val coldAbuseS = coldMask.count { it } * dtS
         for ((t0, t1) in SeriesMath.contiguousRuns(coldMask, grid.t, 1.5, dtS)) {
@@ -141,12 +145,12 @@ object BehaviourAndVirtualDynoAnalyzer {
 
         // 6. Hot-turbo shutdown (sustained load > 70% in final 60 s without >= 15 s idle cooldown)
         var hotTurbo = false
-        val lastRunIdx = (n - 1 downTo 0).firstOrNull { rpm[it] > 300.0 }
+        val lastRunIdx = (n - 1 downTo 0).firstOrNull { activeMask[it] && rpm[it] > 300.0 }
         if (lastRunIdx != null) {
             val tEndRun = grid.t[lastRunIdx]
             val tailStart = tEndRun - cfg.turboHotWindowS
             val tailHot = BooleanArray(n) { i ->
-                grid.t[i] in tailStart..tEndRun && load[i] > cfg.turboHotLoadPct
+                activeMask[i] && grid.t[i] in tailStart..tEndRun && load[i] > cfg.turboHotLoadPct
             }
             val hotRuns = SeriesMath.contiguousRuns(tailHot, grid.t, 5.0, dtS)
             if (hotRuns.isNotEmpty()) {
@@ -155,7 +159,7 @@ object BehaviourAndVirtualDynoAnalyzer {
                     hotTurbo = true
                     var peakTailLoad = 0.0
                     for (i in 0 until n) {
-                        if (grid.t[i] in tailStart..tEndRun && load[i] > peakTailLoad) {
+                        if (activeMask[i] && grid.t[i] in tailStart..tEndRun && load[i] > peakTailLoad) {
                             peakTailLoad = load[i]
                         }
                     }
@@ -185,6 +189,7 @@ object BehaviourAndVirtualDynoAnalyzer {
         val hwyPedalDiffs = mutableListOf<Double>()
 
         for (i in 0 until n) {
+            if (!activeMask[i]) continue
             if (speed[i] >= 1.0) movingSteps++
             if (speed[i] > 15.0 && rpm[i] > 1000.0 && load[i] < 5.0) coastSteps++
             if (speed[i] >= 10.0 && load[i] >= 45.0) {
@@ -195,7 +200,7 @@ object BehaviourAndVirtualDynoAnalyzer {
                     rpm[i] > 3000.0 -> highRpmSteps++
                 }
             }
-            if (i > 0 && speed[i] >= 55.0 && normPedal.isNotEmpty() && normPedal[i] > 2.5) {
+            if (i > 0 && activeMask[i - 1] && speed[i] >= 55.0 && normPedal.isNotEmpty() && normPedal[i] > 2.5) {
                 hwyPedalDiffs.add(abs(normPedal[i] - normPedal[i - 1]) / dtS)
             }
         }
@@ -261,18 +266,19 @@ object BehaviourAndVirtualDynoAnalyzer {
         val n = grid.size
         if (n < 16) return VirtualDynoSummary()
         val dtS = grid.dtS
+        val activeMask = grid.activeMask
         val speed = grid.col("speed_kmh") ?: grid.colOrZeros("gps_speed_kmh")
         val rpm = grid.colOrZeros("rpm")
         val load = grid.colOrZeros("engine_load_pct")
         val baro = grid.col("baro_kpa")
         val iat = grid.col("iat_c")
 
-        val smV = SeriesMath.rollingMean(speed, maxOf(1, (0.75 / dtS).roundToInt()))
+        val smV = rollingMeanPerLeg(speed, maxOf(1, (0.75 / dtS).roundToInt()), activeMask)
         val pullMask3 = BooleanArray(n) { i ->
-            gears[i] == 3 && (load[i] >= 85.0 || (normPedal.isNotEmpty() && normPedal[i] >= 75.0))
+            activeMask[i] && gears[i] == 3 && (load[i] >= 85.0 || (normPedal.isNotEmpty() && normPedal[i] >= 75.0))
         }
         val pullMask4 = BooleanArray(n) { i ->
-            gears[i] == 4 && (load[i] >= 85.0 || (normPedal.isNotEmpty() && normPedal[i] >= 75.0))
+            activeMask[i] && gears[i] == 4 && (load[i] >= 85.0 || (normPedal.isNotEmpty() && normPedal[i] >= 75.0))
         }
 
         val runs3 = SeriesMath.contiguousRuns(pullMask3, grid.t, minDurationS = 3.0, dtS = dtS)
@@ -289,6 +295,7 @@ object BehaviourAndVirtualDynoAnalyzer {
 
         for ((t0, t1) in allPulls) {
             for (i in 1 until n) {
+                if (!activeMask[i] || !activeMask[i - 1]) continue
                 if (grid.t[i] < t0 || grid.t[i] >= t1) continue
                 val vMs = smV[i] / 3.6
                 val aMs2 = ((smV[i] - smV[i - 1]) / 3.6) / dtS
@@ -362,5 +369,39 @@ object BehaviourAndVirtualDynoAnalyzer {
             }
         }
         return peak
+    }
+
+    private fun rollingMeanPerLeg(arr: DoubleArray, windowSteps: Int, activeMask: BooleanArray): DoubleArray {
+        if (arr.isEmpty() || windowSteps <= 1) return arr.copyOf()
+        val out = DoubleArray(arr.size)
+        var i = 0
+        val n = arr.size
+        while (i < n) {
+            if (!activeMask[i]) {
+                i++
+                continue
+            }
+            val legStart = i
+            while (i < n && activeMask[i]) i++
+            val legEnd = i - 1
+            var sum = 0.0
+            var count = 0
+            for (k in legStart..legEnd) {
+                val v = arr[k]
+                if (!v.isNaN()) {
+                    sum += v
+                    count++
+                }
+                if (k - legStart >= windowSteps) {
+                    val old = arr[k - windowSteps]
+                    if (!old.isNaN()) {
+                        sum -= old
+                        count--
+                    }
+                }
+                out[k] = if (count > 0) sum / count else 0.0
+            }
+        }
+        return out
     }
 }

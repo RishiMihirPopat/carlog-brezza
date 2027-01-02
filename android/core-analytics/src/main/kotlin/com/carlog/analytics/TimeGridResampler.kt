@@ -18,6 +18,9 @@ class UniformGrid(
     val dtS: Double = 0.25,
     val cols: Map<String, DoubleArray>,
     val gpsPoints: List<GpsSample> = emptyList(),
+    val activeMask: BooleanArray = BooleanArray(t.size) { true },
+    val legCount: Int = if (t.isEmpty()) 0 else 1,
+    val pausedS: Double = 0.0,
 ) {
     val size: Int get() = t.size
     val isEmpty: Boolean get() = t.isEmpty()
@@ -29,6 +32,9 @@ class UniformGrid(
 
 object SeriesMath {
     const val MAX_GRID_STEPS: Int = 288_000 // 20 hours at 4 Hz (0.25 s)
+    const val SESSION_GAP_THRESHOLD_S: Double = 15.0
+
+    private data class ActiveLeg(val startT: Double, val endT: Double)
 
     private val FAST_INTERP_METRICS = setOf(
         "rpm", "speed_kmh", "engine_load_pct", "fuel_rate_lph",
@@ -94,6 +100,45 @@ object SeriesMath {
         val nSteps = (floor((tMax - tMin) / dtS).toInt() + 1).coerceIn(1, maxSteps)
         val gridT = DoubleArray(nSteps) { idx -> tMin + idx * dtS }
 
+        // Detect active driving legs separated by parked gaps > SESSION_GAP_THRESHOLD_S
+        val mergedTimes = DoubleArray(sorted.size + cleanGps.size)
+        var writeIdx = 0
+        for (s in sorted) mergedTimes[writeIdx++] = s.tSec
+        for (g in cleanGps) mergedTimes[writeIdx++] = g.tSec
+        mergedTimes.sort()
+
+        val legs = mutableListOf<ActiveLeg>()
+        var legStartT = mergedTimes[0]
+        var legEndT = mergedTimes[0]
+        for (k in 1 until mergedTimes.size) {
+            val tk = mergedTimes[k]
+            if (tk - legEndT > SESSION_GAP_THRESHOLD_S) {
+                legs.add(ActiveLeg(legStartT, legEndT))
+                legStartT = tk
+            }
+            legEndT = tk
+        }
+        legs.add(ActiveLeg(legStartT, legEndT))
+
+        val legCount = legs.size
+        var pausedS = 0.0
+        for (i in 1 until legs.size) {
+            pausedS += (legs[i].startT - legs[i - 1].endT).coerceAtLeast(0.0)
+        }
+
+        val activeMask = BooleanArray(nSteps)
+        val halfDt = dtS * 0.5
+        var legIdx = 0
+        for (i in 0 until nSteps) {
+            val ti = gridT[i]
+            while (legIdx < legs.size && ti > legs[legIdx].endT + halfDt) {
+                legIdx++
+            }
+            if (legIdx < legs.size && ti >= legs[legIdx].startT - halfDt) {
+                activeMask[i] = true
+            }
+        }
+
         val byPid = sorted.groupBy { it.pid }
         val cols = linkedMapOf<String, DoubleArray>()
 
@@ -108,10 +153,10 @@ object SeriesMath {
             }
             val raw = DoubleArray(nSteps) { i -> if (counts[i] > 0) sums[i] / counts[i] else Double.NaN }
             if (pid in FAST_INTERP_METRICS) {
-                interpolateLinearInPlace(raw, maxGapSteps = maxFastGap)
-                fillEdgesInPlace(raw)
+                fillFastMetricPerLegInPlace(raw, activeMask, maxGapSteps = maxFastGap, maxEdgeSteps = maxFastGap)
             } else {
-                forwardBackFillInPlace(raw)
+                forwardBackFillPerLegInPlace(raw, activeMask)
+                fillEdgesInPlace(raw)
             }
             cols[pid] = raw
         }
@@ -125,13 +170,14 @@ object SeriesMath {
                 g.speedMps?.takeIf { it.isFinite() }?.let { gpsSpeed[idx] = it * 3.6 }
                 g.altitudeM?.takeIf { it.isFinite() }?.let { gpsAlt[idx] = it }
             }
+            val maxGpsGap = maxOf(4, (5.0 / dtS).roundToInt())
             if (gpsSpeed.any { !it.isNaN() }) {
-                interpolateLinearInPlace(gpsSpeed, maxGapSteps = maxOf(4, (5.0 / dtS).roundToInt()))
-                fillEdgesInPlace(gpsSpeed)
+                fillFastMetricPerLegInPlace(gpsSpeed, activeMask, maxGapSteps = maxGpsGap, maxEdgeSteps = maxGpsGap)
                 cols["gps_speed_kmh"] = gpsSpeed
             }
             if (gpsAlt.any { !it.isNaN() }) {
-                forwardBackFillInPlace(gpsAlt)
+                forwardBackFillPerLegInPlace(gpsAlt, activeMask)
+                fillEdgesInPlace(gpsAlt)
                 cols["gps_alt_m"] = gpsAlt
             }
         }
@@ -149,12 +195,85 @@ object SeriesMath {
             }
         }
 
-        return UniformGrid(gridT, dtS, cols, cleanGps)
+        return UniformGrid(gridT, dtS, cols, cleanGps, activeMask, legCount, pausedS)
     }
 
-    private fun interpolateLinearInPlace(arr: DoubleArray, maxGapSteps: Int) {
+    private fun fillFastMetricPerLegInPlace(
+        arr: DoubleArray,
+        activeMask: BooleanArray,
+        maxGapSteps: Int,
+        maxEdgeSteps: Int,
+    ) {
+        var i = 0
+        val n = arr.size
+        while (i < n) {
+            if (!activeMask[i]) {
+                arr[i] = 0.0
+                i++
+                continue
+            }
+            val legStart = i
+            while (i < n && activeMask[i]) i++
+            val legEnd = i - 1
+
+            interpolateLinearInPlace(arr, legStart, legEnd, maxGapSteps)
+
+            var firstValid = -1
+            var lastValid = -1
+            for (k in legStart..legEnd) {
+                if (!arr[k].isNaN()) {
+                    if (firstValid < 0) firstValid = k
+                    lastValid = k
+                }
+            }
+            if (firstValid >= 0) {
+                if (firstValid - legStart <= maxEdgeSteps) {
+                    val v = arr[firstValid]
+                    for (k in legStart until firstValid) arr[k] = v
+                }
+                if (legEnd - lastValid <= maxEdgeSteps) {
+                    val v = arr[lastValid]
+                    for (k in (lastValid + 1)..legEnd) arr[k] = v
+                }
+            }
+            for (k in legStart..legEnd) {
+                if (arr[k].isNaN()) arr[k] = 0.0
+            }
+        }
+    }
+
+    private fun forwardBackFillPerLegInPlace(arr: DoubleArray, activeMask: BooleanArray) {
+        var i = 0
+        val n = arr.size
+        while (i < n) {
+            if (!activeMask[i]) {
+                i++
+                continue
+            }
+            val legStart = i
+            while (i < n && activeMask[i]) i++
+            val legEnd = i - 1
+
+            var firstValid = -1
+            for (k in legStart..legEnd) {
+                if (!arr[k].isNaN()) {
+                    firstValid = k
+                    break
+                }
+            }
+            if (firstValid < 0) continue
+            val firstVal = arr[firstValid]
+            for (k in legStart until firstValid) arr[k] = firstVal
+            var last = firstVal
+            for (k in firstValid..legEnd) {
+                if (arr[k].isNaN()) arr[k] = last else last = arr[k]
+            }
+        }
+    }
+
+    private fun interpolateLinearInPlace(arr: DoubleArray, startIdx: Int, endIdx: Int, maxGapSteps: Int) {
         var prevValid = -1
-        for (i in arr.indices) {
+        for (i in startIdx..endIdx) {
             if (!arr[i].isNaN()) {
                 if (prevValid >= 0 && (i - prevValid) > 1 && (i - prevValid - 1) <= maxGapSteps) {
                     val v0 = arr[prevValid]
@@ -177,10 +296,6 @@ object SeriesMath {
         for (i in firstValid until arr.size) {
             if (arr[i].isNaN()) arr[i] = last else last = arr[i]
         }
-    }
-
-    private fun forwardBackFillInPlace(arr: DoubleArray) {
-        fillEdgesInPlace(arr)
     }
 
     fun contiguousRuns(

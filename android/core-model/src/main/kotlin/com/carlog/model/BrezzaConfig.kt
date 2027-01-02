@@ -16,6 +16,7 @@ data class BrezzaConfig(
     val adapterName: String = "OBDII",
     val kwpProtocol: String = "5",
     val endGraceSeconds: Double = 90.0,
+    val tripContinuationWindowSeconds: Double = 3600.0,
     val autoConnectEnabled: Boolean = true,
     val upiAutoFillupEnabled: Boolean = true,
     val gpsLoggingEnabled: Boolean = true,

@@ -24,7 +24,7 @@ from carlog.config import AppConfig
 from carlog.storage.repository import Repository
 from carlog.types import FullTripStats
 
-ALGO_VERSION = 1
+ALGO_VERSION = 2
 
 
 def analyze_and_store_trip(

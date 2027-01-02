@@ -76,6 +76,7 @@ class LiveTelemetryAccumulator(
     private val latestValues = mutableMapOf<String, Double>()
     private var lastStepT: Double? = null
     private var tripStartT: Double? = null
+    private var priorDurationS = 0.0
     private var tripDistKm = 0.0
     private var tripFuelL = 0.0
     private var cruiseHoldStartT: Double? = null
@@ -84,9 +85,19 @@ class LiveTelemetryAccumulator(
     fun resetTrip() {
         lastStepT = null
         tripStartT = null
+        priorDurationS = 0.0
         tripDistKm = 0.0
         tripFuelL = 0.0
         cruiseHoldStartT = null
+    }
+
+    fun seedTripTotals(priorDistanceKm: Double, priorFuelLitres: Double, priorDurationS: Double) {
+        lastStepT = null
+        tripStartT = null
+        cruiseHoldStartT = null
+        tripDistKm = priorDistanceKm.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+        tripFuelL = priorFuelLitres.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+        this.priorDurationS = priorDurationS.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
     }
 
     fun update(
@@ -188,7 +199,7 @@ class LiveTelemetryAccumulator(
             tripFuelL += fuelRateLph * (dtS / 3600.0)
         }
         lastStepT = nowSec
-        val tripDur = if (tripStartT != null) (nowSec - tripStartT!!).coerceAtLeast(0.0) else 0.0
+        val tripDur = priorDurationS + (if (tripStartT != null) (nowSec - tripStartT!!).coerceAtLeast(0.0) else 0.0)
         val tripAvgKml = if (tripDistKm >= 0.1 && tripFuelL >= 0.01) round1(tripDistKm / tripFuelL) else null
 
         return LiveTelemetrySnapshot(

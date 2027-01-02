@@ -265,11 +265,11 @@ class BackupExportManager(
     suspend fun importJsonlLines(lines: List<String>): Int = importJsonlSequence(lines.asSequence())
 
     private suspend fun importJsonlSequence(lines: Sequence<String>): Int {
-        val finalized = mutableListOf<String>()
+        val finalized = linkedSetOf<String>()
         val sm = TripLifecycleMachine(
-            endGraceSeconds = 90.0,
+            endGraceSeconds = repo.endGraceSeconds(),
             onTripStarted = { t, restV, crankV ->
-                repo.startTrip(t, restV, crankV)
+                repo.startOrContinueTrip(t, restV, crankV, isGpsOnly = false).tripId
             },
             onSamplesBuffered = { tid, pts ->
                 repo.appendSamples(tid, pts)

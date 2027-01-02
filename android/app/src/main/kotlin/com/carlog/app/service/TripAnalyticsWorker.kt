@@ -66,7 +66,7 @@ class TripAnalyticsWorker(
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "trip_analytics_$tripId",
-                ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.REPLACE,
                 req,
             )
         }

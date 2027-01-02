@@ -30,6 +30,9 @@ interface CarLogDao {
     @Query("SELECT * FROM trips ORDER BY startedAt ASC")
     suspend fun getTripsAsc(): List<TripEntity>
 
+    @Query("SELECT * FROM trips ORDER BY startedAt DESC LIMIT 1")
+    suspend fun getLatestTrip(): TripEntity?
+
     @Query("SELECT * FROM trips WHERE id = :tripId LIMIT 1")
     suspend fun getTrip(tripId: String): TripEntity?
 
@@ -43,11 +46,23 @@ interface CarLogDao {
     @Query("SELECT * FROM samples WHERE tripId = :tripId ORDER BY t ASC")
     suspend fun getSamplesForTrip(tripId: String): List<SampleEntity>
 
+    @Query("SELECT MAX(t) FROM samples WHERE tripId = :tripId")
+    suspend fun getMaxSampleTimeForTrip(tripId: String): Double?
+
+    @Query("SELECT COUNT(*) FROM samples WHERE tripId = :tripId")
+    suspend fun getSampleCountForTrip(tripId: String): Int
+
     @Insert
     suspend fun insertGpsPoints(rows: List<GpsPointEntity>)
 
     @Query("SELECT * FROM gps_points WHERE tripId = :tripId ORDER BY t ASC")
     suspend fun getGpsForTrip(tripId: String): List<GpsPointEntity>
+
+    @Query("SELECT MAX(t) FROM gps_points WHERE tripId = :tripId")
+    suspend fun getMaxGpsTimeForTrip(tripId: String): Double?
+
+    @Query("SELECT COUNT(*) FROM gps_points WHERE tripId = :tripId")
+    suspend fun getGpsCountForTrip(tripId: String): Int
 
     @Insert
     suspend fun insertImuSamples(rows: List<ImuSampleEntity>)

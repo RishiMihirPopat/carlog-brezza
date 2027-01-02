@@ -21,6 +21,8 @@ class TripSummaryStats(TypedDict):
     speed_bands_s: dict[str, float]
     speed_bands_pct: dict[str, float]
     drive_type: str
+    leg_count: int
+    paused_s: float
 
 
 class BehaviourSummary(TypedDict):

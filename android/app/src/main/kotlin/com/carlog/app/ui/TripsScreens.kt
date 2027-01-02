@@ -163,13 +163,29 @@ fun TripDetailScreen(
 
         if (state.trip == null || st == null) {
             item(key = "trip_loading") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(stringResource(R.string.trip_analyzing), color = TextMuted)
+                if (state.statsLoading || state.trip == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(stringResource(R.string.trip_analyzing), color = TextMuted)
+                    }
+                } else {
+                    ExpressiveCard {
+                        Text(
+                            text = "Trip status: ${state.trip.status.replaceFirstChar { it.uppercaseChar() }}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "No telemetry samples recorded for this trip yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted,
+                        )
+                    }
                 }
             }
             return@LazyColumn
@@ -235,6 +251,12 @@ private fun OverviewSection(st: FullTripStats) {
                 "${formatDur(st.trip.durationS)} / ${formatDur(st.trip.movingS)} / ${formatDur(st.trip.idleS)}",
                 Modifier.weight(1f),
             )
+        }
+        if (st.trip.legCount > 1) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricGridCell("Combined legs", "${st.trip.legCount} legs", Modifier.weight(1f))
+                MetricGridCell("Stop break", formatDur(st.trip.pausedS), Modifier.weight(1f))
+            }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MetricGridCell(

@@ -112,13 +112,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val openTrip: (String) -> Unit = remember(navController) {
+                    { tid ->
+                        navController.navigate("trip/${Uri.encode(tid)}") {
+                            launchSingleTop = true
+                        }
+                    }
+                }
+
                 LaunchedEffect(deepLinkTripId) {
                     val tid = deepLinkTripId
                     if (!tid.isNullOrBlank()) {
                         pendingTripDeepLink.value = null
-                        navController.navigate("trip/$tid") {
-                            launchSingleTop = true
-                        }
+                        openTrip(tid)
                     }
                 }
 
@@ -244,7 +250,7 @@ class MainActivity : ComponentActivity() {
                             HomeScreen(
                                 state = home,
                                 recorderStatus = recorder,
-                                onTripClick = { tid -> navController.navigate("trip/$tid") },
+                                onTripClick = openTrip,
                                 onStartStopObd = toggleObdRecorder,
                                 onStartStopGpsDrive = toggleGpsDrive,
                                 onOpenMileageTab = {
@@ -258,9 +264,7 @@ class MainActivity : ComponentActivity() {
                                 onConfirmPendingFillup = viewModel::confirmPendingFillup,
                                 onDeleteFillup = viewModel::deleteFillup,
                                 onCreateSampleGpsTrip = {
-                                    viewModel.createSampleGpsTrip { tid ->
-                                        navController.navigate("trip/$tid")
-                                    }
+                                    viewModel.createSampleGpsTrip { tid -> openTrip(tid) }
                                 },
                             )
                         }
@@ -298,7 +302,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         composable("trip/{tripId}") { entry ->
-                            val tid = entry.arguments?.getString("tripId") ?: return@composable
+                            val tid = entry.arguments?.getString("tripId")?.let(Uri::decode) ?: return@composable
                             val detailState by remember(tid) {
                                 viewModel.observeTripDetail(tid)
                             }.collectAsStateWithLifecycle(initialValue = TripDetailUiState())
@@ -322,6 +326,9 @@ class MainActivity : ComponentActivity() {
                                 recorderStatus = recorder,
                                 mapCacheSizeMb = cacheMb,
                                 onToggleAutoConnect = { en -> viewModel.updateConfig { it.copy(autoConnectEnabled = en) } },
+                                onSelectContinuationWindowSeconds = { sec ->
+                                    viewModel.updateConfig { it.copy(tripContinuationWindowSeconds = sec) }
+                                },
                                 onToggleGpsLogging = { en -> viewModel.updateConfig { it.copy(gpsLoggingEnabled = en) } },
                                 onSelectMapTileMode = { mode -> viewModel.updateConfig { it.copy(mapTileMode = mode) } },
                                 onClearMapCache = viewModel::clearMapTileCache,
@@ -345,9 +352,7 @@ class MainActivity : ComponentActivity() {
                                 onImportJsonl = { importJsonlLauncher.launch(arrayOf("*/*")) },
                                 onImportPythonDb = { importDbLauncher.launch(arrayOf("*/*")) },
                                 onCreateSampleGpsTrip = {
-                                    viewModel.createSampleGpsTrip { tid ->
-                                        navController.navigate("trip/$tid")
-                                    }
+                                    viewModel.createSampleGpsTrip { tid -> openTrip(tid) }
                                 },
                                 onRecomputeAll = viewModel::recomputeAll,
                             )

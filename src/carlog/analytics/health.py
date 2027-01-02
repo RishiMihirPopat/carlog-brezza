@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from carlog.analytics.series import get_active_mask
 from carlog.config import HealthConfig
 from carlog.types import HealthMetricSummary
 
@@ -59,6 +60,8 @@ def extract_trip_health_metrics(
         return {}
 
     metrics: dict[str, float] = {}
+    active_leg_arr = get_active_mask(grid)
+    active_leg = pd.Series(active_leg_arr, index=grid.index)
     rpm = grid["rpm"].fillna(0.0) if "rpm" in grid.columns else pd.Series(0.0, index=grid.index)
     speed = grid["speed_kmh"].fillna(0.0) if "speed_kmh" in grid.columns else pd.Series(0.0, index=grid.index)
     load = (
@@ -74,7 +77,7 @@ def extract_trip_health_metrics(
         else ("ecu_voltage_v" if "ecu_voltage_v" in grid.columns else None)
     )
     if volt_col is not None:
-        running_v = grid.loc[rpm > 700.0, volt_col].dropna()
+        running_v = grid.loc[active_leg & (rpm > 700.0), volt_col].dropna()
         if len(running_v) >= 4:
             # Brezza uses a smart-charging alternator (14.2-14.7 V during recovery/overrun,
             # ~12.3-12.8 V float once charged); use p90 so float mode doesn't trigger false alerts
@@ -83,25 +86,28 @@ def extract_trip_health_metrics(
                 float(np.percentile(running_v.to_numpy(dtype=float), 90)), 2
             )
         # Also detect cranking dip if present at very start of grid
-        head_v = grid[volt_col].iloc[: max(1, round(5.0 / dt_s))].dropna()
+        head_len = max(1, round(5.0 / dt_s))
+        head_v = grid[volt_col].iloc[:head_len].loc[active_leg.iloc[:head_len]].dropna()
         if not head_v.empty and float(head_v.min()) < 11.2:
             metrics["crank_min_v"] = round(float(head_v.min()), 2)
 
-    # 2. Coolant peak and thermostat warm-up time to 80 C (only on cold starts <= 40 C)
+    # 2. Coolant peak and thermostat warm-up time to 80 C (only on cold starts <= 40 C, first leg only)
     if "coolant_c" in grid.columns:
-        coolant = grid["coolant_c"].dropna()
-        if not coolant.empty:
-            metrics["max_coolant_c"] = round(float(coolant.max()), 1)
-            start_c = float(coolant.iloc[0])
-            if start_c <= 40.0:
-                reached = coolant[coolant >= cfg.warmup_target_c]
-                if not reached.empty:
-                    t0 = float(coolant.index[0])
-                    t_warm = float(reached.index[0])
-                    metrics["warmup_to_80c_s"] = round(t_warm - t0, 1)
+        active_coolant = grid.loc[active_leg, "coolant_c"].dropna()
+        if not active_coolant.empty:
+            metrics["max_coolant_c"] = round(float(active_coolant.max()), 1)
+        inactive_positions = np.flatnonzero(~active_leg_arr)
+        first_leg_end = int(inactive_positions[0]) if len(inactive_positions) > 0 else len(grid)
+        first_leg_coolant = grid["coolant_c"].iloc[:first_leg_end].dropna()
+        if not first_leg_coolant.empty and float(first_leg_coolant.iloc[0]) <= 40.0:
+            reached = first_leg_coolant[first_leg_coolant >= cfg.warmup_target_c]
+            if not reached.empty:
+                t0 = float(first_leg_coolant.index[0])
+                t_warm = float(reached.index[0])
+                metrics["warmup_to_80c_s"] = round(t_warm - t0, 1)
 
     # 3. Turbo boost (MAP - baro) in reference torque band (1800-2600 RPM, load >= 65%)
-    torque_band = (rpm >= 1800.0) & (rpm <= 2600.0) & (load >= 65.0)
+    torque_band = active_leg & (rpm >= 1800.0) & (rpm <= 2600.0) & (load >= 65.0)
     if "map_kpa" in grid.columns and int(torque_band.sum()) >= 4:
         baro = (
             grid["baro_kpa"].ffill().bfill()
@@ -129,7 +135,7 @@ def extract_trip_health_metrics(
         if "coolant_c" in grid.columns
         else pd.Series(True, index=grid.index)
     )
-    warm_idle = is_warm & (speed < 1.0) & (rpm >= 650.0) & (rpm <= 1000.0)
+    warm_idle = active_leg & is_warm & (speed < 1.0) & (rpm >= 650.0) & (rpm <= 1000.0)
     min_idle_steps = max(8, round(8.0 / dt_s))
     if int(warm_idle.sum()) >= min_idle_steps:
         idle_rpm = rpm.loc[warm_idle]
@@ -141,7 +147,7 @@ def extract_trip_health_metrics(
 
     # 6. Intercooler delta (IAT - ambient while cruising >= 50 km/h)
     if "iat_c" in grid.columns and "ambient_c" in grid.columns:
-        cruise = speed >= 50.0
+        cruise = active_leg & (speed >= 50.0)
         if int(cruise.sum()) >= 8:
             delta = (grid["iat_c"] - grid["ambient_c"]).loc[cruise].dropna()
             if len(delta) >= 8:

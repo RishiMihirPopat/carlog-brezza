@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
+import math
 
 from carlog.obd.poller import SamplePoint
 from carlog.storage.repository import Repository, utc_iso
@@ -18,6 +20,24 @@ class TripState(StrEnum):
     ENDING = "ending"
 
 
+def should_continue_trip(
+    prev_ended_at_s: float,
+    new_started_at_s: float,
+    continuation_window_s: float,
+) -> bool:
+    """Return True if a new drive leg starts within the continuation window after the prior leg ended."""
+    if not (
+        math.isfinite(prev_ended_at_s)
+        and math.isfinite(new_started_at_s)
+        and math.isfinite(continuation_window_s)
+    ):
+        return False
+    if continuation_window_s <= 0.0:
+        return False
+    gap_s = new_started_at_s - prev_ended_at_s
+    return 0.0 <= gap_s <= continuation_window_s
+
+
 @dataclass
 class TripTransitionEvent:
     prev_state: TripState
@@ -27,7 +47,7 @@ class TripTransitionEvent:
 
 
 class TripStateMachine:
-    """Manages trip detection, 90 s engine-off grace window, and pre-crank voltage capture."""
+    """Manages trip detection, 90 s engine-off grace window, 1 h continuation, and pre-crank voltage capture."""
 
     def __init__(
         self,
@@ -35,6 +55,7 @@ class TripStateMachine:
         vehicle_id: str,
         end_grace_s: float = 90.0,
         commit_interval_s: float = 2.0,
+        continuation_window_s: float = 3600.0,
         on_trip_started: Callable[[str, float], float | None] | None = None,
         on_trip_finalized: Callable[[str, str, float], None] | None = None,
     ) -> None:
@@ -42,6 +63,7 @@ class TripStateMachine:
         self.vehicle_id = vehicle_id
         self.end_grace_s = end_grace_s
         self.commit_interval_s = commit_interval_s
+        self.continuation_window_s = continuation_window_s
         # Optional hooks:
         # on_trip_started(trip_id, t) -> optional ecu_dist_start_km
         # on_trip_finalized(trip_id, status, t) -> runs post-trip per-trip poll & analytics
@@ -181,6 +203,44 @@ class TripStateMachine:
 
     def _begin_trip(self, t: float, initial_samples: Sequence[SamplePoint]) -> None:
         started_iso = utc_iso(t)
+        latest = self.repo.get_latest_trip(self.vehicle_id)
+        if latest is not None and latest.get("ended_at") and self.continuation_window_s > 0.0:
+            try:
+                prev_end_ts = datetime.fromisoformat(str(latest["ended_at"])).timestamp()
+            except ValueError:
+                prev_end_ts = float("nan")
+            if should_continue_trip(prev_end_ts, t, self.continuation_window_s):
+                tid = str(latest["id"])
+                self.repo.reopen_trip(tid)
+                self.current_trip_id = tid
+                self.state = TripState.IN_TRIP
+                self._ending_since = None
+                self._last_running_t = t
+                self._last_commit_t = t
+
+                existing_metrics = {
+                    str(r["metric"]) for r in self.repo.get_trip_health_snapshots(tid)
+                }
+                if self.resting_voltage_v is not None and "resting_battery_v" not in existing_metrics:
+                    self.repo.add_health_snapshot(
+                        self.vehicle_id, started_iso, "resting_battery_v", self.resting_voltage_v, tid
+                    )
+                if self.crank_min_voltage_v is not None and "crank_min_v" not in existing_metrics:
+                    self.repo.add_health_snapshot(
+                        self.vehicle_id, started_iso, "crank_min_v", self.crank_min_voltage_v, tid
+                    )
+                self._pre_start_voltages.clear()
+                self.resting_voltage_v = None
+                self.crank_min_voltage_v = None
+
+                if self._on_trip_started is not None:
+                    ecu_start = self._on_trip_started(tid, t)
+                    if ecu_start is not None and latest.get("ecu_dist_start_km") is None:
+                        self.repo.set_trip_ecu_distance(tid, start_km=ecu_start)
+
+                self._buffer_samples(t, initial_samples, force_commit=True)
+                return
+
         tid = self.repo.start_trip(self.vehicle_id, started_at=started_iso)
         self.current_trip_id = tid
         self.state = TripState.IN_TRIP

@@ -478,4 +478,99 @@ class BrezzaAnalyticsTest {
         // After t=10 s (idx >= 40), lateral acceleration should remain unit-scaled at ~4.0 m/s^2 (not cos(30)=3.46)
         assertThat(kotlin.math.abs(aLat[50])).isWithin(0.15).of(4.0)
     }
+
+    @Test
+    fun continuedTripWithThirtyMinuteBreakExcludesParkedGapFromDurationFuelAndHealth() {
+        val samples = mutableListOf<SamplePoint>()
+        val gps = mutableListOf<com.carlog.model.GpsSample>()
+        val continuousSamples = mutableListOf<SamplePoint>()
+        val continuousGps = mutableListOf<com.carlog.model.GpsSample>()
+        val tBase = 1_765_880_000.0
+        val degPerSec = 40.0 / 3.6 / 111_320.0
+
+        // Leg 1: 0..300 s at steady 40 km/h, coolant warming 35 -> 62 C (never reaches 80 C in Leg 1)
+        for (sec in 0..300) {
+            val t = tBase + sec
+            val coolant = 35.0 + (sec / 300.0) * 27.0
+            samples.add(SamplePoint(t, "rpm", 1680.0))
+            samples.add(SamplePoint(t, "speed_kmh", 40.0))
+            samples.add(SamplePoint(t, "engine_load_pct", 38.0))
+            samples.add(SamplePoint(t, "coolant_c", coolant))
+            gps.add(
+                com.carlog.model.GpsSample(
+                    tSec = t,
+                    lat = 17.4000 + sec * degPerSec,
+                    lon = 78.4000,
+                    speedMps = 40.0 / 3.6,
+                    accuracyM = 5f,
+                )
+            )
+
+            continuousSamples.add(SamplePoint(t, "rpm", 1680.0))
+            continuousSamples.add(SamplePoint(t, "speed_kmh", 40.0))
+            continuousSamples.add(SamplePoint(t, "engine_load_pct", 38.0))
+            continuousSamples.add(SamplePoint(t, "coolant_c", coolant))
+            continuousGps.add(
+                com.carlog.model.GpsSample(
+                    tSec = t,
+                    lat = 17.4000 + sec * degPerSec,
+                    lon = 78.4000,
+                    speedMps = 40.0 / 3.6,
+                    accuracyM = 5f,
+                )
+            )
+        }
+
+        // 30-minute engine-off break (300..2100 s), then Leg 2: 2100..2400 s at steady 40 km/h, coolant 55 -> 84 C
+        for (sec in 0..300) {
+            val tGap = tBase + 2100.0 + sec
+            val tCont = tBase + 301.0 + sec
+            val coolant = 55.0 + (sec / 300.0) * 29.0
+            val lat = 17.4000 + (301 + sec) * degPerSec
+
+            samples.add(SamplePoint(tGap, "rpm", 1680.0))
+            samples.add(SamplePoint(tGap, "speed_kmh", 40.0))
+            samples.add(SamplePoint(tGap, "engine_load_pct", 38.0))
+            samples.add(SamplePoint(tGap, "coolant_c", coolant))
+            gps.add(
+                com.carlog.model.GpsSample(
+                    tSec = tGap,
+                    lat = lat,
+                    lon = 78.4000,
+                    speedMps = 40.0 / 3.6,
+                    accuracyM = 5f,
+                )
+            )
+
+            continuousSamples.add(SamplePoint(tCont, "rpm", 1680.0))
+            continuousSamples.add(SamplePoint(tCont, "speed_kmh", 40.0))
+            continuousSamples.add(SamplePoint(tCont, "engine_load_pct", 38.0))
+            continuousSamples.add(SamplePoint(tCont, "coolant_c", coolant))
+            continuousGps.add(
+                com.carlog.model.GpsSample(
+                    tSec = tCont,
+                    lat = lat,
+                    lon = 78.4000,
+                    speedMps = 40.0 / 3.6,
+                    accuracyM = 5f,
+                )
+            )
+        }
+
+        val res = BrezzaTripAnalyticsPipeline.analyzeTrip(samples, gpsSamples = gps)
+        val baseline = BrezzaTripAnalyticsPipeline.analyzeTrip(continuousSamples, gpsSamples = continuousGps)
+
+        assertThat(res.stats.trip.legCount).isEqualTo(2)
+        assertThat(res.stats.trip.pausedS).isWithin(2.0).of(1800.0)
+        assertThat(res.stats.trip.durationS).isWithin(2.0).of(600.0)
+        assertThat(res.stats.trip.avgSpeedKmh).isWithin(1.0).of(40.0)
+        assertThat(res.stats.fuel.runningHours).isWithin(0.01).of(600.0 / 3600.0)
+        assertThat(res.stats.fuel.fuelLitres).isWithin(0.01).of(baseline.stats.fuel.fuelLitres)
+
+        val eventTypes = res.events.map { it.type }
+        assertThat(eventTypes).doesNotContain("long_idle")
+        assertThat(eventTypes).doesNotContain("harsh_brake")
+        assertThat(eventTypes).doesNotContain("harsh_accel")
+        assertThat(res.stats.engineHealth.warmupTo80cS).isNull()
+    }
 }
